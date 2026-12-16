@@ -5,6 +5,7 @@ import { ErrorBoundary } from './components/ErrorBoundary.tsx';
 import { MissionOverlays, type ActiveModal } from './components/MissionOverlays.tsx';
 import { MissionScreen } from './components/MissionScreen.tsx';
 import { SourcesScreen } from './components/SourcesScreen.tsx';
+import { LunarRoverSection } from './components/LunarRoverSection.tsx';
 import type { Point } from './lib/astar.ts';
 import { lunarAudio } from './lib/audio.ts';
 import { LANDING_PRESETS, type LandingSite } from './lib/lunarTerrain3d.ts';
@@ -343,13 +344,16 @@ export default function App() {
             />
           )}
 
-          {screen === 'sources' && (
+ {screen === 'sources' && (
+          <div className="space-y-8">
+            <LunarRoverSection />
             <SourcesScreen
               terrain={terrain}
               units={settings.units}
               onBackToMission={() => navigateTo('mission')}
             />
-          )}
+          </div>
+        )}
         </ErrorBoundary>
       </main>
 
