@@ -1,5 +1,6 @@
 import {
   AlertTriangle,
+  ArrowUp,
   BarChart3,
   Bot,
   Camera,
@@ -11,16 +12,19 @@ import {
   FolderOpen,
   Globe,
   Layers,
+  MessageSquare,
   Moon,
   Play,
   Radar,
   RefreshCw,
   RotateCcw,
+  Send,
   SlidersHorizontal,
   Sparkles,
   Square,
   Sun,
   Undo2,
+  X,
 } from 'lucide-react';
 import {
   useCallback,
@@ -29,10 +33,16 @@ import {
   useRef,
   useState,
   type ChangeEvent,
+  type FormEvent,
 } from 'react';
+import type {
+  AgentActionBundle,
+  AgentToolTraceStep,
+} from '../lib/agentService.ts';
 import {
   computeStraightLineBaseline,
   findSafeRouteAStar,
+  type PlanningMode,
   type Point,
   type StraightLineBaseline,
 } from '../lib/astar.ts';
@@ -46,9 +56,14 @@ import {
   type LandingSite,
   type SurfaceContext,
 } from '../lib/lunarTerrain3d.ts';
+import { createReportRecord } from '../lib/missionHistory.ts';
 import { loadMoonHeightSource, type MoonHeightSource } from '../lib/moonLoader.ts';
 import { computeMissionPar, evaluateMissionStars } from '../lib/realMissions.ts';
-import type { ForwardSensorScan } from '../lib/roverSensing.ts';
+import type {
+  ForwardSensorScan,
+  LandformClass,
+  RoverPerception,
+} from '../lib/roverSensing.ts';
 import {
   formatDistanceValue,
   formatElevationValue,
@@ -56,8 +71,18 @@ import {
   getElevationUnitLabel,
   type AppSettings,
 } from '../lib/settings.ts';
+import { computeSkyEphemeris } from '../lib/astronomySky.ts';
 import { validateTerrainJson, type TerrainData } from '../lib/terrain.ts';
-import type { RunMetrics } from '../types/mission.ts';
+import type {
+  MissionCycleStage,
+  MissionPlan,
+  MissionReportRecord,
+  MissionRunLog,
+  RunEventEntry,
+  RunEventKind,
+  RunMetrics,
+} from '../types/mission.ts';
+import { createInitialSkySettings, type SkySettingsState } from '../types/sky.ts';
 import { InclinometerGauge } from './InclinometerGauge.tsx';
 import {
   MissionDrive3DView,
@@ -66,6 +91,7 @@ import {
   type LiveTelemetry3D,
 } from './MissionDrive3DView.tsx';
 import { MissionMinimap } from './MissionMinimap.tsx';
+import { SkyControlPanel } from './SkyControlPanel.tsx';
 import { TouchJoystick, type JoystickAxis } from './TouchJoystick.tsx';
 
 interface MissionScreenProps {
@@ -76,8 +102,14 @@ interface MissionScreenProps {
   landingSite: LandingSite;
   onSelectLandingSite: (site: LandingSite) => void;
   settings: AppSettings;
+  skySettings?: SkySettingsState;
+  onChangeSkySettings?: (next: SkySettingsState) => void;
   paused: boolean;
   restartNonce: number;
+  initialTaskRequest?: { id: number; text: string } | null;
+  initialManualMode?: boolean;
+  onClearInitialTask?: () => void;
+  onSaveMissionReport?: (report: MissionReportRecord) => void;
   onRetryLoadTerrain: () => void;
   onLoadLocalTerrain: (data: TerrainData) => void;
   maxSlopeDeg: number;
@@ -100,6 +132,19 @@ const CAMERA_MODE_LABELS: Record<CameraMode, string> = {
   overhead: 'ზემოდან',
 };
 
+const LANDFORM_LABELS: Record<LandformClass, string> = {
+  bowl: 'ქვაბული',
+  rim: 'კრატერის კიდე',
+  ridge: 'ქედი',
+  flat: 'ვაკე',
+};
+
+const QUICK_TASK_CHIPS: ReadonlyArray<string> = [
+  'წადი იმ ბორცვთან, კრატერები და ციცაბო ფერდობები აარიდე',
+  'იპოვე ყველაზე უსაფრთხო გზა 5 კმ-ზე',
+  'დაბრუნდი საწყის წერტილში',
+];
+
 function formatDuration(ms: number): string {
   const totalSec = Math.max(0, ms / 1000);
   const mins = Math.floor(totalSec / 60);
@@ -114,8 +159,14 @@ export function MissionScreen({
   landingSite,
   onSelectLandingSite,
   settings,
+  skySettings: skySettingsProp,
+  onChangeSkySettings: onChangeSkySettingsProp,
   paused,
   restartNonce,
+  initialTaskRequest,
+  initialManualMode = false,
+  onClearInitialTask,
+  onSaveMissionReport,
   onLoadLocalTerrain,
   maxSlopeDeg,
   onChangeMaxSlopeDeg,
@@ -129,6 +180,23 @@ export function MissionScreen({
   onOpenDebrief,
   onBackToGlobe,
 }: MissionScreenProps) {
+  const [fallbackSkySettings, setFallbackSkySettings] = useState<SkySettingsState>(() =>
+    createInitialSkySettings()
+  );
+  const skySettings = skySettingsProp ?? fallbackSkySettings;
+  const onChangeSkySettings = onChangeSkySettingsProp ?? setFallbackSkySettings;
+
+  const skyEphemeris = useMemo(
+    () =>
+      computeSkyEphemeris(
+        skySettings.timeMs,
+        landingSite.latDeg,
+        landingSite.lonDeg
+      ),
+    [skySettings.timeMs, landingSite.latDeg, landingSite.lonDeg]
+  );
+
+  const [starmapError, setStarmapError] = useState<string | null>(null);
   const [moonSource, setMoonSource] = useState<MoonHeightSource | null>(null);
   const [moonLoading, setMoonLoading] = useState(true);
   const [moonError, setMoonError] = useState<string | null>(null);
@@ -144,6 +212,10 @@ export function MissionScreen({
   const [forbiddenDeg, setForbiddenDeg] = useState(() =>
     maxSlopeDeg >= 10 && maxSlopeDeg <= 45 ? maxSlopeDeg : 25
   );
+  const [avoidCraters, setAvoidCraters] = useState(true);
+  const [rockMarginM, setRockMarginM] = useState(1.5);
+  const [planningMode, setPlanningMode] = useState<PlanningMode>('balanced');
+
   const [sunAngleDeg, setSunAngleDeg] = useState(12);
   const [earthshineEnabled, setEarthshineEnabled] = useState(false);
   const [controlsOpen, setControlsOpen] = useState(false);
@@ -166,12 +238,39 @@ export function MissionScreen({
   const [agentPath, setAgentPath] = useState<Point[]>([]);
   const [agentReport, setAgentReport] = useState<AgentProgressReport | null>(null);
   const [localFileError, setLocalFileError] = useState<string | null>(null);
+  const [safetyStopBanner, setSafetyStopBanner] = useState<string | null>(null);
+
+  // Task -> Plan -> Execute -> Report cycle state
+  const [cycleStage, setCycleStage] = useState<MissionCycleStage>('task');
+  const [activePlan, setActivePlan] = useState<MissionPlan | null>(null);
+  const [editingPlanPrompt, setEditingPlanPrompt] = useState(false);
+  const [runEvents, setRunEvents] = useState<RunEventEntry[]>([]);
+  const [reportGenerating, setReportGenerating] = useState(false);
+
+  // Georgian AI Task Console state
+  const [aiDrawerOpen, setAiDrawerOpen] = useState(false);
+  const [taskInput, setTaskInput] = useState(initialTaskRequest?.text ?? '');
+  const [aiBusy, setAiBusy] = useState(false);
+  const [aiReply, setAiReply] = useState<string | null>(null);
+  const [aiError, setAiError] = useState<string | null>(null);
+  const [aiTrace, setAiTrace] = useState<AgentToolTraceStep[]>([]);
+
+  const handledTaskIdRef = useRef<number | null>(null);
+  const execStartedAtRef = useRef<number>(0);
+  const execFinalizedRef = useRef<boolean>(false);
+  const runEventsRef = useRef<RunEventEntry[]>([]);
+  runEventsRef.current = runEvents;
+  const planSnapshotRef = useRef<MissionPlan | null>(null);
+  planSnapshotRef.current = activePlan;
+
+  const [perception, setPerception] = useState<RoverPerception | null>(null);
 
   const [sensorScan, setSensorScan] = useState<ForwardSensorScan>({
     detections: [],
     nearestRockDistM: null,
     nearestBlockingRockDistM: null,
     nearestSteepSlopeDistM: null,
+    nearestCraterEdgeDistM: null,
     steepestAheadDeg: 0,
     hasBlockingHazard: false,
     hasCautionHazard: false,
@@ -205,6 +304,7 @@ export function MissionScreen({
   const touchJoystickRef = useRef<JoystickAxis>({ throttle: 0, steer: 0 });
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const fetchAbortRef = useRef<AbortController | null>(null);
+  const agentAbortRef = useRef<AbortController | null>(null);
   const prevRestartNonceRef = useRef(restartNonce);
 
   useEffect(() => {
@@ -316,6 +416,9 @@ export function MissionScreen({
         start: startCell,
         goal: found.goalCell,
         maxSlopeDeg: forbiddenDeg,
+        avoidCraters,
+        rockMarginM,
+        mode: planningMode,
       });
       const base = computeStraightLineBaseline(
         {
@@ -339,6 +442,11 @@ export function MissionScreen({
           globalDistanceKm: astarRes.distanceKm,
           localDetours: 0,
           localDetourMeters: 0,
+          replans: 0,
+          rocksAvoided: 0,
+          craterRimsAvoided: astarRes.craterRimsAvoided ?? 0,
+          riskScore: astarRes.riskScore ?? 0,
+          uphillMeters: astarRes.uphillMeters ?? 0,
           collisions: 0,
           steepestSlopeDeg: astarRes.steepestSlopeDeg,
           elapsedMs: 0,
@@ -362,6 +470,7 @@ export function MissionScreen({
     setAutoAgentActive(false);
     setAgentReport(null);
     setAgentError(null);
+    setSafetyStopBanner(null);
     setCollisions(0);
     setCollisionAlert(null);
     setGoalReached(false);
@@ -410,6 +519,7 @@ export function MissionScreen({
   const handleRestartMission = useCallback(() => {
     setAutoAgentActive(false);
     setAgentReport(null);
+    setSafetyStopBanner(null);
     setRestartSignal((n) => n + 1);
     setCollisions(0);
     setCollisionAlert(null);
@@ -468,6 +578,7 @@ export function MissionScreen({
 
     setAgentPhase('fetching');
     setAgentError(null);
+    setSafetyStopBanner(null);
 
     try {
       const resp = await fetch('/api/route', {
@@ -477,6 +588,9 @@ export function MissionScreen({
           start: startCell,
           goal,
           maxSlopeDeg: forbiddenDeg,
+          avoidCraters,
+          rockMarginM,
+          mode: planningMode,
           size: patchGrid.size,
           cellMeters: patchGrid.cellMeters,
           source: patchGrid.source,
@@ -494,6 +608,9 @@ export function MissionScreen({
         path?: Point[];
         distanceKm?: number;
         steepestSlopeDeg?: number;
+        uphillMeters?: number;
+        riskScore?: number;
+        craterRimsAvoided?: number;
         stepSlopesDeg?: number[];
         exploredCount?: number;
         straightLineBaseline?: StraightLineBaseline;
@@ -544,6 +661,11 @@ export function MissionScreen({
         globalDistanceKm: data.distanceKm ?? 0,
         localDetours: 0,
         localDetourMeters: 0,
+        replans: 0,
+        rocksAvoided: 0,
+        craterRimsAvoided: data.craterRimsAvoided ?? 0,
+        riskScore: data.riskScore ?? 0,
+        uphillMeters: data.uphillMeters ?? 0,
         collisions: 0,
         steepestSlopeDeg: data.steepestSlopeDeg ?? 0,
         elapsedMs: 0,
@@ -559,11 +681,447 @@ export function MissionScreen({
       setAgentPhase('idle');
       setAgentError('მარშრუტის სერვისთან კავშირი ვერ დამყარდა.');
     }
-  }, [patchGrid, startCell, goal, forbiddenDeg, agentPhase, baseline, onSaveAgentRun]);
+  }, [
+    patchGrid,
+    startCell,
+    goal,
+    forbiddenDeg,
+    avoidCraters,
+    rockMarginM,
+    planningMode,
+    agentPhase,
+    baseline,
+    onSaveAgentRun,
+  ]);
+
+  const handleSubmitAiTask = useCallback(
+    async (rawMsg?: string) => {
+      if (!patchGrid || aiBusy) return;
+      const msg = (rawMsg ?? taskInput).trim().slice(0, 800);
+      if (!msg) return;
+
+      agentAbortRef.current?.abort();
+      const ctrl = new AbortController();
+      agentAbortRef.current = ctrl;
+
+      // In PLAN phase, rover must NEVER move until user clicks "დამტკიცება"
+      setAutoAgentActive(false);
+      setCycleStage('plan');
+      setActivePlan(null);
+      setEditingPlanPrompt(false);
+      setAiDrawerOpen(false);
+      setAiBusy(true);
+      setAiError(null);
+      setAiReply(null);
+      setAiTrace([]);
+      setSafetyStopBanner(null);
+
+      const halfPatch = (patchGrid.size - 1) / 2;
+      const currentRoverCell: Point = {
+        x: Math.max(
+          0,
+          Math.min(patchGrid.size - 1, Math.round(halfPatch + telemetry.eastM / patchGrid.cellMeters))
+        ),
+        y: Math.max(
+          0,
+          Math.min(patchGrid.size - 1, Math.round(halfPatch - telemetry.northM / patchGrid.cellMeters))
+        ),
+      };
+
+      const activeRun = agentRun ?? manualRun;
+
+      try {
+        const resp = await fetch('/api/agent', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            phase: 'plan',
+            message: msg,
+            roverState: {
+              latDeg: telemetry.latDeg,
+              lonDeg: telemetry.lonDeg,
+              elevationMeters: telemetry.elevationMeters,
+              slopeDeg: telemetry.slopeDeg,
+              cautionDeg,
+              forbiddenDeg,
+              rockAbundance,
+              avoidCraters,
+              rockMarginM,
+              mode: planningMode,
+              landingLatDeg: landingSite.latDeg,
+              landingLonDeg: landingSite.lonDeg,
+              siteLabel: landingSite.label,
+              startCell,
+              roverCell: currentRoverCell,
+              goalCell: goal,
+              drivingActive: false,
+              collisions,
+              replans: agentReport?.replans ?? 0,
+              rocksAvoided: agentReport?.rocksAvoided ?? 0,
+              craterRimsAvoided: agentReport?.craterRimsAvoided ?? 0,
+              terrain: patchGrid,
+              lastRunSummary: activeRun
+                ? {
+                    mode: activeRun.mode,
+                    distanceKm: activeRun.distanceKm,
+                    elapsedSec: Number((activeRun.elapsedMs / 1000).toFixed(1)),
+                    steepestSlopeDeg: activeRun.steepestSlopeDeg,
+                    collisions: activeRun.collisions,
+                    replans: activeRun.replans ?? 0,
+                    rocksAvoided: activeRun.rocksAvoided ?? 0,
+                    craterRimsAvoided: activeRun.craterRimsAvoided ?? 0,
+                    completed: activeRun.completed,
+                  }
+                : null,
+            },
+          }),
+          signal: ctrl.signal,
+        });
+
+        const data = (await resp.json()) as {
+          ok: boolean;
+          error?: string;
+          reply?: string;
+          trace?: AgentToolTraceStep[];
+          actions?: AgentActionBundle;
+          plan?: MissionPlan;
+        };
+
+        if (ctrl.signal.aborted) return;
+
+        if (!resp.ok || !data.ok) {
+          setAiError(data.error || 'AI აგენტის გამოძახება ვერ მოხერხდა.');
+          return;
+        }
+
+        if (Array.isArray(data.trace)) setAiTrace(data.trace);
+        if (data.reply) setAiReply(data.reply);
+
+        const actions = data.actions;
+        if (actions) {
+          if (actions.constraints) {
+            setForbiddenDeg(actions.constraints.maxSlopeDeg);
+            setAvoidCraters(actions.constraints.avoidCraters);
+            setRockMarginM(actions.constraints.rockMarginM);
+            setPlanningMode(actions.constraints.mode);
+          }
+          if (actions.goalCell) {
+            onChangeGoal(actions.goalCell);
+            setGoalReached(false);
+          }
+          if (actions.plannedRoute) {
+            if (actions.plannedRoute.found) {
+              setAgentPath(actions.plannedRoute.path);
+              setAgentPhase('done');
+              setAgentError(null);
+              const stepHeights = actions.plannedRoute.path.map(
+                (pt) => patchGrid.heights[pt.y * patchGrid.size + pt.x]
+              );
+              onSaveAgentRun({
+                mode: 'agent',
+                completed: false,
+                found: true,
+                distanceKm: actions.plannedRoute.distanceKm,
+                globalDistanceKm: actions.plannedRoute.distanceKm,
+                localDetours: 0,
+                localDetourMeters: 0,
+                replans: 0,
+                rocksAvoided: 0,
+                craterRimsAvoided: actions.plannedRoute.craterRimsAvoided,
+                riskScore: actions.plannedRoute.riskScore,
+                uphillMeters: actions.plannedRoute.uphillMeters,
+                collisions: 0,
+                steepestSlopeDeg: actions.plannedRoute.steepestSlopeDeg,
+                elapsedMs: 0,
+                path: actions.plannedRoute.path,
+                stepSlopesDeg: actions.plannedRoute.stepSlopesDeg,
+                stepHeights,
+                maxSlopeLimitDeg:
+                  actions.constraints?.maxSlopeDeg ?? forbiddenDeg,
+                exploredCount: actions.plannedRoute.exploredCount,
+                baseline,
+              });
+            } else {
+              setAgentPath([]);
+              setAgentPhase('no_route');
+              setAgentError(
+                actions.plannedRoute.reason ||
+                  'აგენტმა უსაფრთხო მარშრუტი ვერ იპოვა.'
+              );
+            }
+          }
+        }
+
+        if (data.plan) {
+          setActivePlan(data.plan);
+          setTaskInput(data.plan.taskText);
+        }
+      } catch (err) {
+        if ((err as Error)?.name === 'AbortError') return;
+        setAiError(
+          'AI აგენტის სერვისთან კავშირი გაწყდა. ხელით მართვა და A* ღილაკები ჩვეულებრივ მუშაობს.'
+        );
+      } finally {
+        if (!ctrl.signal.aborted) setAiBusy(false);
+      }
+    },
+    [
+      patchGrid,
+      aiBusy,
+      taskInput,
+      telemetry.eastM,
+      telemetry.northM,
+      telemetry.latDeg,
+      telemetry.lonDeg,
+      telemetry.elevationMeters,
+      telemetry.slopeDeg,
+      cautionDeg,
+      forbiddenDeg,
+      rockAbundance,
+      avoidCraters,
+      rockMarginM,
+      planningMode,
+      landingSite.latDeg,
+      landingSite.lonDeg,
+      landingSite.label,
+      startCell,
+      goal,
+      collisions,
+      agentReport,
+      agentRun,
+      manualRun,
+      onChangeGoal,
+      onSaveAgentRun,
+      baseline,
+    ]
+  );
+
+  // Trigger PLAN automatically when arriving from Mission Control Landing with a task
+  useEffect(() => {
+    if (!patchGrid || moonLoading) return;
+    if (initialManualMode) {
+      setCycleStage('task');
+      setActivePlan(null);
+      setAutoAgentActive(false);
+      onClearInitialTask?.();
+      return;
+    }
+    if (
+      initialTaskRequest &&
+      initialTaskRequest.text.trim() &&
+      handledTaskIdRef.current !== initialTaskRequest.id
+    ) {
+      handledTaskIdRef.current = initialTaskRequest.id;
+      setTaskInput(initialTaskRequest.text);
+      void handleSubmitAiTask(initialTaskRequest.text);
+      onClearInitialTask?.();
+    }
+  }, [
+    patchGrid,
+    moonLoading,
+    initialManualMode,
+    initialTaskRequest,
+    handleSubmitAiTask,
+    onClearInitialTask,
+  ]);
+
+  const appendRunEvent = useCallback((kind: RunEventKind, messageKa: string) => {
+    const tSec =
+      execStartedAtRef.current > 0
+        ? Math.max(0, Number(((Date.now() - execStartedAtRef.current) / 1000).toFixed(1)))
+        : 0;
+    setRunEvents((prev) => [...prev.slice(-29), { tSec, kind, messageKa }]);
+  }, []);
+
+  const finalizeExecuteToReport = useCallback(
+    async (
+      outcome: 'completed' | 'stopped' | 'failed',
+      failureReason?: string,
+      reportOverride?: AgentProgressReport | null
+    ) => {
+      if (execFinalizedRef.current || !patchGrid) return;
+      execFinalizedRef.current = true;
+      setAutoAgentActive(false);
+      setCycleStage('report');
+      setReportGenerating(true);
+
+      const finalElapsedSec =
+        execStartedAtRef.current > 0
+          ? Math.max(0.1, Number(((Date.now() - execStartedAtRef.current) / 1000).toFixed(1)))
+          : Number((elapsedMsRef.current / 1000).toFixed(1));
+
+      const plan = planSnapshotRef.current;
+      const rep = reportOverride ?? agentReport;
+      const actualDistKm = Math.max(rep?.actualDistanceKm ?? 0, telemetry.distanceKm);
+      const totalCollisions = Math.max(collisions, rep?.collisions ?? 0);
+
+      const runLog: MissionRunLog = {
+        taskText: plan?.taskText || taskInput || 'ავტონომიური მისია',
+        siteLabel: landingSite.label,
+        outcome,
+        failureReason,
+        planDistanceKm: plan?.lengthKm ?? agentRun?.globalDistanceKm ?? actualDistKm,
+        actualDistanceKm: actualDistKm,
+        planMaxSlopeDeg: plan?.maxSlopeDeg ?? agentRun?.steepestSlopeDeg ?? 0,
+        actualMaxSlopeDeg: steepestSlopeRef.current,
+        maxSlopeLimitDeg: plan?.constraints.maxSlopeDeg ?? forbiddenDeg,
+        elapsedSec: finalElapsedSec,
+        collisions: totalCollisions,
+        replans: rep?.replans ?? 0,
+        rocksAvoided: rep?.rocksAvoided ?? 0,
+        craterRimsAvoided: rep?.craterRimsAvoided ?? 0,
+        planPath: plan?.path ?? agentPath,
+        actualPath: trailCells.length > 0 ? trailCells : [startCell],
+        gridSize: patchGrid.size,
+        cellMeters: patchGrid.cellMeters,
+        heights: patchGrid.heights,
+        goalCell: plan?.goalCell ?? goal,
+        events: runEventsRef.current,
+      };
+
+      if (agentRun) {
+        onSaveAgentRun({
+          ...agentRun,
+          completed: outcome === 'completed',
+          distanceKm: actualDistKm,
+          replans: runLog.replans,
+          rocksAvoided: runLog.rocksAvoided,
+          craterRimsAvoided: Math.max(agentRun.craterRimsAvoided ?? 0, runLog.craterRimsAvoided),
+          collisions: totalCollisions,
+          steepestSlopeDeg: Math.max(agentRun.steepestSlopeDeg, steepestSlopeRef.current),
+          elapsedMs: finalElapsedSec * 1000,
+        });
+      }
+
+      try {
+        const resp = await fetch('/api/agent', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            phase: 'report',
+            message: runLog.taskText,
+            roverState: {
+              latDeg: telemetry.latDeg,
+              lonDeg: telemetry.lonDeg,
+              elevationMeters: telemetry.elevationMeters,
+              slopeDeg: telemetry.slopeDeg,
+              cautionDeg,
+              forbiddenDeg,
+              rockAbundance,
+              avoidCraters,
+              rockMarginM,
+              mode: planningMode,
+              landingLatDeg: landingSite.latDeg,
+              landingLonDeg: landingSite.lonDeg,
+              siteLabel: landingSite.label,
+              startCell,
+              roverCell: startCell,
+              goalCell: runLog.goalCell,
+              drivingActive: false,
+              collisions: totalCollisions,
+              replans: runLog.replans,
+              rocksAvoided: runLog.rocksAvoided,
+              craterRimsAvoided: runLog.craterRimsAvoided,
+              terrain: patchGrid,
+            },
+            runLog,
+          }),
+        });
+        const data = (await resp.json()) as {
+          ok?: boolean;
+          report?: MissionReportRecord;
+        };
+        const finalRecord: MissionReportRecord =
+          data.ok && data.report
+            ? {
+                ...data.report,
+                runLog: {
+                  ...data.report.runLog,
+                  heights: patchGrid.heights,
+                  planPath: runLog.planPath,
+                  actualPath: runLog.actualPath,
+                  events: runLog.events,
+                },
+              }
+            : createReportRecord({ runLog, aiGenerated: false });
+        onSaveMissionReport?.(finalRecord);
+      } catch {
+        const fallbackRecord = createReportRecord({
+          runLog,
+          aiGenerated: false,
+          aiUnavailableReason: 'სერვერთან კავშირი გაწყდა',
+        });
+        onSaveMissionReport?.(fallbackRecord);
+      } finally {
+        setReportGenerating(false);
+        onOpenDebrief();
+      }
+    },
+    [
+      patchGrid,
+      agentReport,
+      telemetry.distanceKm,
+      telemetry.latDeg,
+      telemetry.lonDeg,
+      telemetry.elevationMeters,
+      telemetry.slopeDeg,
+      collisions,
+      taskInput,
+      landingSite.label,
+      landingSite.latDeg,
+      landingSite.lonDeg,
+      agentRun,
+      forbiddenDeg,
+      agentPath,
+      trailCells,
+      startCell,
+      goal,
+      cautionDeg,
+      rockAbundance,
+      avoidCraters,
+      rockMarginM,
+      planningMode,
+      onSaveAgentRun,
+      onSaveMissionReport,
+      onOpenDebrief,
+    ]
+  );
+
+  const handleApprovePlan = useCallback(() => {
+    if (!activePlan || activePlan.status !== 'ready' || activePlan.path.length < 2) return;
+    execFinalizedRef.current = false;
+    execStartedAtRef.current = Date.now();
+    setAgentPath(activePlan.path);
+    if (activePlan.goalCell) onChangeGoal(activePlan.goalCell);
+    setRestartSignal((n) => n + 1);
+    setCollisions(0);
+    setCollisionAlert(null);
+    setGoalReached(false);
+    setSafetyStopBanner(null);
+    setTrailCells([startCell]);
+    trailSlopesRef.current = [];
+    trailHeightsRef.current = [];
+    steepestSlopeRef.current = 0;
+    elapsedMsRef.current = 0;
+    setElapsedMs(0);
+    setRunEvents([{ tSec: 0, kind: 'start', messageKa: 'გეგმა დამტკიცდა — ავტონომიური მართვა იწყება' }]);
+    setCycleStage('execute');
+    setAutoAgentActive(true);
+  }, [activePlan, onChangeGoal, startCell]);
+
+  const handleCancelPlan = useCallback(() => {
+    agentAbortRef.current?.abort();
+    setAutoAgentActive(false);
+    setActivePlan(null);
+    setEditingPlanPrompt(false);
+    setCycleStage('task');
+    setAiError(null);
+  }, []);
 
   useEffect(() => {
     return () => {
       fetchAbortRef.current?.abort();
+      agentAbortRef.current?.abort();
     };
   }, []);
 
@@ -625,6 +1183,7 @@ export function MissionScreen({
       if (agentRun && agentRun.found) {
         onSaveAgentRun({
           ...agentRun,
+          completed: report.completed || agentRun.completed,
           globalDistanceKm:
             report.globalDistanceKm > 0
               ? report.globalDistanceKm
@@ -635,11 +1194,94 @@ export function MissionScreen({
               : agentRun.distanceKm,
           localDetours: report.localDetours,
           localDetourMeters: report.localDetourMeters,
+          replans: report.replans,
+          rocksAvoided: report.rocksAvoided,
+          craterRimsAvoided: Math.max(
+            agentRun.craterRimsAvoided ?? 0,
+            report.craterRimsAvoided
+          ),
+          elapsedMs: Math.max(agentRun.elapsedMs, elapsedMsRef.current),
           collisions: report.collisions,
         });
       }
+      if (cycleStage === 'execute' && report.completed) {
+        void finalizeExecuteToReport('completed', undefined, report);
+      }
     },
-    [autoAgentActive, agentRun, onSaveAgentRun]
+    [autoAgentActive, agentRun, onSaveAgentRun, cycleStage, finalizeExecuteToReport]
+  );
+
+  const handleGoalPicked = useCallback(
+    (pt: Point) => {
+      onChangeGoal(pt);
+      setGoalReached(false);
+      setAutoAgentActive(false);
+      setSafetyStopBanner(null);
+      if (patchGrid) {
+        const res = findSafeRouteAStar(
+          {
+            size: patchGrid.size,
+            cellMeters: patchGrid.cellMeters,
+            heights: patchGrid.heights,
+          },
+          {
+            start: startCell,
+            goal: pt,
+            maxSlopeDeg: forbiddenDeg,
+            avoidCraters,
+            rockMarginM,
+            mode: planningMode,
+          }
+        );
+        if (res.found) {
+          setAgentPath(res.path);
+          setAgentPhase('done');
+          setAgentError(null);
+          const stepHeights = res.path.map(
+            (p) => patchGrid.heights[p.y * patchGrid.size + p.x]
+          );
+          onSaveAgentRun({
+            mode: 'agent',
+            completed: false,
+            found: true,
+            distanceKm: res.distanceKm,
+            globalDistanceKm: res.distanceKm,
+            localDetours: 0,
+            localDetourMeters: 0,
+            replans: 0,
+            rocksAvoided: 0,
+            craterRimsAvoided: res.craterRimsAvoided ?? 0,
+            riskScore: res.riskScore ?? 0,
+            uphillMeters: res.uphillMeters ?? 0,
+            collisions: 0,
+            steepestSlopeDeg: res.steepestSlopeDeg,
+            elapsedMs: 0,
+            path: res.path,
+            stepSlopesDeg: res.stepSlopesDeg,
+            stepHeights,
+            maxSlopeLimitDeg: forbiddenDeg,
+            exploredCount: res.exploredCount,
+            baseline,
+          });
+        } else {
+          setAgentPath([]);
+          setAgentPhase('no_route');
+          setAgentError(res.reason || 'მიზნამდე უსაფრთხო გზა არ მოიძებნა.');
+          onSaveAgentRun(null);
+        }
+      }
+    },
+    [
+      onChangeGoal,
+      patchGrid,
+      startCell,
+      forbiddenDeg,
+      avoidCraters,
+      rockMarginM,
+      planningMode,
+      onSaveAgentRun,
+      baseline,
+    ]
   );
 
   const handleFileChange = async (e: ChangeEvent<HTMLInputElement>) => {
@@ -761,11 +1403,16 @@ export function MissionScreen({
         showSlopeOverlay={showSlopeOverlay}
         illustrativeDetailEnabled={illustrativeDetailEnabled}
         rockAbundance={rockAbundance}
+        avoidCraters={avoidCraters}
+        rockMarginM={rockMarginM}
+        planningMode={planningMode}
         autoAgentActive={autoAgentActive}
         cautionDeg={cautionDeg}
         forbiddenDeg={forbiddenDeg}
         sunAngleDeg={sunAngleDeg}
         earthshineEnabled={earthshineEnabled}
+        skySettings={skySettings}
+        ephemeris={skyEphemeris}
         quality={settings.quality}
         sensitivity={settings.sensitivity}
         paused={paused}
@@ -773,6 +1420,7 @@ export function MissionScreen({
         restartSignal={restartSignal}
         collisionFlashAt={collisionFlashAt}
         touchJoystickRef={touchJoystickRef}
+        onStarmapError={setStarmapError}
         onTelemetry={(next) => {
           setTelemetry(next);
           if (next.slopeDeg > steepestSlopeRef.current) {
@@ -780,6 +1428,24 @@ export function MissionScreen({
           }
         }}
         onSensorUpdate={setSensorScan}
+        onPerceptionUpdate={setPerception}
+        onPickGoalCell={handleGoalPicked}
+        onAgentReplanned={(newPath, replanCount) => {
+          setAgentPath(newPath);
+          setAgentReport((prev) =>
+            prev ? { ...prev, replans: replanCount } : prev
+          );
+        }}
+        onAgentEvent={(kind, messageKa) => {
+          appendRunEvent(kind, messageKa);
+        }}
+        onAgentSafetyStop={(reason) => {
+          setAutoAgentActive(false);
+          setSafetyStopBanner(reason);
+          if (cycleStage === 'execute') {
+            void finalizeExecuteToReport('failed', reason);
+          }
+        }}
         onAgentStateChange={handleAgentStateChange}
         onCollision={(slopeDeg, reason = 'slope', rockHeightM) => {
           setCollisions((c) => c + 1);
@@ -802,13 +1468,16 @@ export function MissionScreen({
         onGoalReached={() => {
           setGoalReached(true);
           saveCurrentManualMetrics(true);
+          if (cycleStage === 'execute') {
+            void finalizeExecuteToReport('completed');
+          }
         }}
       />
 
       {/* TOP HUD ROW: Clean non-overlapping layout at 375px and 1440px */}
       <div className="pointer-events-none absolute top-2 left-2 right-2 sm:top-2.5 sm:left-2.5 sm:right-2.5 z-15 flex items-start justify-between gap-1.5 sm:gap-2.5">
-        {/* TOP-LEFT HUD: Site Name, Lat/Lon, Resolution Note & Alerts */}
-        <div className="flex-1 min-w-0 max-w-[186px] sm:max-w-[350px] flex flex-col gap-1.5">
+        {/* TOP-LEFT HUD: Site Name, Lat/Lon, Real-Data Perception, Resolution Note & Alerts */}
+        <div className="flex-1 min-w-0 max-w-[192px] sm:max-w-[360px] flex flex-col gap-1.5">
           <div className="pointer-events-auto bg-[#05070D]/90 border border-[#8C8A86]/35 px-2 sm:px-3 py-1.5 sm:py-2 space-y-1">
             <div className="flex items-center justify-between gap-1.5 sm:gap-2">
               <h1 className="text-[11px] sm:text-sm font-semibold text-[#E8EEF5] truncate">
@@ -832,6 +1501,39 @@ export function MissionScreen({
                 {formatElevationValue(telemetry.elevationMeters, settings.units, 0)} {elevUnit}
               </span>
             </div>
+
+            {/* Real-Data Perception Strip (Uphill arrow, Ahead slope, Landform, 30m Risk) */}
+            {perception && (
+              <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 pt-0.5 border-t border-[#8C8A86]/20 text-[9px] sm:text-[10px] font-mono tabular-nums text-[#E8EEF5]">
+                <span
+                  className="inline-flex items-center gap-1 text-[#F2A541]"
+                  title={`აღმართის აზიმუტი ${Math.round(perception.uphillAzimuthDeg)}°`}
+                >
+                  <ArrowUp
+                    className="w-3 h-3 transition-transform"
+                    style={{ transform: `rotate(${Math.round(perception.uphillRelDeg)}deg)` }}
+                    aria-hidden="true"
+                  />
+                  <span>აღმართი {perception.uphillSlopeDeg.toFixed(1)}°</span>
+                </span>
+                <span>წინ {perception.slopeAheadDeg.toFixed(1)}°</span>
+                <span className="text-[#5FD0C5]">
+                  {LANDFORM_LABELS[perception.landform]}
+                </span>
+                <span className="hidden sm:inline text-[#8C8A86]">
+                  30მ რისკი:{' '}
+                  <span
+                    className={
+                      perception.riskMap30m.maxRisk >= 70
+                        ? 'text-[#E5533D]'
+                        : 'text-[#E8EEF5]'
+                    }
+                  >
+                    {perception.riskMap30m.maxRisk}%
+                  </span>
+                </span>
+              </div>
+            )}
 
             <div className="flex flex-wrap items-center gap-1 pt-0.5 text-[9px] sm:text-[10px]">
               {telemetry.inSite5m || siteStartsInSite5m ? (
@@ -857,17 +1559,292 @@ export function MissionScreen({
                 </span>
               )}
             </div>
+
+            <p className="hidden sm:block text-[9px] text-[#8C8A86] leading-tight">
+              ქვები სტატისტიკურია; რუკის გარჩევადობაზე მცირე ფერდობები უხილავია.
+            </p>
           </div>
 
-          {/* Autonomous Agent Live Detour Telemetry Banner */}
-          {(autoAgentActive || (agentReport && agentReport.localDetours > 0)) && (
+          {/* PLAN STAGE PANEL (Rover remains stationary until "დამტკიცება") */}
+          {cycleStage === 'plan' && (aiBusy || aiError || activePlan) && (
+            <div className="pointer-events-auto bg-[#05070D]/95 border border-[#8C8A86]/45 p-3 space-y-2.5 text-xs">
+              <div className="flex items-center justify-between gap-2 border-b border-[#8C8A86]/25 pb-1.5">
+                <span className="font-mono text-[11px] uppercase tracking-wider text-[#F2A541]">
+                  {aiBusy
+                    ? 'PLAN · იგეგმება...'
+                    : activePlan?.status === 'ready'
+                      ? 'PLAN · მზადაა დასამტკიცებლად'
+                      : 'PLAN · შეფასება'}
+                </span>
+                {activePlan && (
+                  <span className="font-mono tabular-nums text-[11px] text-[#8C8A86]">
+                    რისკი: {activePlan.estimatedRisk}/100
+                  </span>
+                )}
+              </div>
+
+              {aiBusy && (
+                <p className="text-xs text-[#E8EEF5]">
+                  აგენტი აანალიზებს რელიეფს და თვლის უსაფრთხო A* მარშრუტს...
+                </p>
+              )}
+
+              {aiError && (
+                <div className="space-y-2" role="alert">
+                  <p className="text-xs text-[#E5533D]">{aiError}</p>
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void handleSubmitAiTask(taskInput)}
+                      className="px-2.5 py-1 border border-[#F2A541] text-[#F2A541] text-[11px] cursor-pointer"
+                    >
+                      ხელახლა ცდა
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleCancelPlan}
+                      className="px-2.5 py-1 border border-[#8C8A86]/45 text-[#E8EEF5] text-[11px] cursor-pointer"
+                    >
+                      ხელით ტარებაზე გადასვლა
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {activePlan && !aiBusy && (
+                <div className="space-y-2.5">
+                  <div className="space-y-0.5">
+                    <p className="text-[11px] text-[#8C8A86]">მიზანი</p>
+                    <p className="font-medium text-[#E8EEF5]">{activePlan.goalLabel}</p>
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-2 border-y border-[#8C8A86]/20 py-1.5 font-mono tabular-nums text-[11px]">
+                    <div>
+                      <span className="text-[#8C8A86] block font-sans text-[10px]">სიგრძე</span>
+                      <span className="text-[#E8EEF5]">{activePlan.lengthKm.toFixed(2)} კმ</span>
+                    </div>
+                    <div>
+                      <span className="text-[#8C8A86] block font-sans text-[10px]">მაქს. დახრა</span>
+                      <span className="text-[#E8EEF5]">{activePlan.maxSlopeDeg.toFixed(1)}°</span>
+                    </div>
+                    <div>
+                      <span className="text-[#8C8A86] block font-sans text-[10px]">ზღვარი</span>
+                      <span className="text-[#5FD0C5]">{activePlan.constraints.maxSlopeDeg}°</span>
+                    </div>
+                  </div>
+
+                  <div className="text-[10px] text-[#8C8A86] flex flex-wrap gap-x-3 gap-y-0.5 font-mono">
+                    <span>კრატერის არიდება: {activePlan.constraints.avoidCraters ? 'კი' : 'არა'}</span>
+                    <span>ქვების მარჟა: {activePlan.constraints.rockMarginM.toFixed(1)} მ</span>
+                  </div>
+
+                  {activePlan.status === 'ready' && activePlan.steps.length > 0 && (
+                    <div className="space-y-1">
+                      <p className="text-[10px] text-[#8C8A86] uppercase tracking-wider">
+                        შესრულების ნაბიჯები
+                      </p>
+                      <ol className="list-decimal list-inside space-y-0.5 text-[11px] text-[#E8EEF5]/95 max-h-28 overflow-y-auto">
+                        {activePlan.steps.map((st, idx) => (
+                          <li key={idx}>{st}</li>
+                        ))}
+                      </ol>
+                    </div>
+                  )}
+
+                  {activePlan.refusalReason && (
+                    <div className="border-l-2 border-[#E5533D] pl-2 py-0.5 text-[11px] text-[#E5533D]">
+                      {activePlan.refusalReason}
+                    </div>
+                  )}
+
+                  {activePlan.whatCouldGoWrong.length > 0 && (
+                    <div className="space-y-1">
+                      <p className="text-[10px] text-[#F2A541] uppercase tracking-wider">
+                        რა შეიძლება წავიდეს არასწორად
+                      </p>
+                      <ul className="space-y-0.5 text-[10px] text-[#8C8A86] leading-snug max-h-24 overflow-y-auto">
+                        {activePlan.whatCouldGoWrong.map((w, idx) => (
+                          <li key={idx}>• {w}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+
+                  {activePlan.alternativeSuggestion && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTaskInput(activePlan.alternativeSuggestion!.commandText);
+                        void handleSubmitAiTask(activePlan.alternativeSuggestion!.commandText);
+                      }}
+                      className="w-full text-left px-2.5 py-1.5 border border-[#5FD0C5]/60 text-[11px] text-[#5FD0C5] hover:bg-[#5FD0C5]/10 cursor-pointer"
+                    >
+                      უსაფრთხო ალტერნატივა: {activePlan.alternativeSuggestion.label}
+                    </button>
+                  )}
+
+                  {editingPlanPrompt && (
+                    <form
+                      onSubmit={(e: FormEvent) => {
+                        e.preventDefault();
+                        void handleSubmitAiTask(taskInput);
+                      }}
+                      className="flex items-center gap-1.5 pt-1"
+                    >
+                      <input
+                        type="text"
+                        value={taskInput}
+                        onChange={(e) => setTaskInput(e.target.value.slice(0, 800))}
+                        maxLength={800}
+                        className="flex-1 min-w-0 bg-[#0A0F1A] border border-[#8C8A86]/50 px-2 py-1 text-[11px] text-[#E8EEF5] focus:outline-none focus:border-[#F2A541]"
+                      />
+                      <button
+                        type="submit"
+                        disabled={!taskInput.trim()}
+                        className="px-2.5 py-1 bg-[#F2A541] text-[#05070D] text-[11px] font-semibold cursor-pointer"
+                      >
+                        განახლება
+                      </button>
+                    </form>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-[#8C8A86]/20">
+                    {activePlan.status === 'ready' && (
+                      <button
+                        type="button"
+                        onClick={handleApprovePlan}
+                        className="flex-1 px-3 py-1.5 bg-[#F2A541] text-[#05070D] text-xs font-semibold hover:bg-[#F2A541]/90 cursor-pointer"
+                      >
+                        დამტკიცება
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setEditingPlanPrompt((v) => !v)}
+                      className="px-2.5 py-1.5 border border-[#8C8A86]/45 text-xs text-[#E8EEF5] hover:border-[#E8EEF5] cursor-pointer"
+                    >
+                      შეცვლა
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleCancelPlan}
+                      className="px-2.5 py-1.5 border border-[#8C8A86]/35 text-xs text-[#8C8A86] hover:text-[#E5533D] hover:border-[#E5533D] cursor-pointer"
+                    >
+                      გაუქმება
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* EXECUTE STAGE LIVE TELEMETRY & ANNOUNCEMENTS PANEL */}
+          {cycleStage === 'execute' && (
+            <div className="pointer-events-auto bg-[#05070D]/95 border border-[#5FD0C5]/60 p-3 space-y-2 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-mono text-[11px] uppercase tracking-wider text-[#5FD0C5]">
+                  EXECUTE · ავტონომიური სვლა
+                </span>
+                <span className="font-mono tabular-nums text-[11px] text-[#E8EEF5]">
+                  {agentReport?.progressPct ?? 0}%
+                </span>
+              </div>
+
+              <div className="w-full h-1 bg-[#8C8A86]/25 overflow-hidden">
+                <div
+                  className="h-full bg-[#5FD0C5] transition-all duration-150"
+                  style={{ width: `${Math.max(3, agentReport?.progressPct ?? 0)}%` }}
+                />
+              </div>
+
+              {activePlan && activePlan.steps.length > 0 && (() => {
+                const pct = agentReport?.progressPct ?? 0;
+                const stepIdx = Math.min(
+                  activePlan.steps.length - 1,
+                  Math.floor((pct / 100) * activePlan.steps.length)
+                );
+                return (
+                  <p className="text-[11px] text-[#E8EEF5]">
+                    <span className="font-mono text-[#F2A541]">
+                      ნაბიჯი {stepIdx + 1}/{activePlan.steps.length}:
+                    </span>{' '}
+                    {activePlan.steps[stepIdx]}
+                  </p>
+                );
+              })()}
+
+              <div className="grid grid-cols-3 gap-2 font-mono tabular-nums text-[10px] sm:text-[11px] border-y border-[#8C8A86]/20 py-1.5">
+                <div>
+                  <span className="text-[#8C8A86] block font-sans text-[9px]">სიჩქარე / დახრა</span>
+                  <span>
+                    {Math.abs(telemetry.speedMps).toFixed(1)} მ/წმ · {telemetry.slopeDeg.toFixed(1)}°
+                  </span>
+                </div>
+                <div>
+                  <span className="text-[#8C8A86] block font-sans text-[9px]">სენსორი / გეგმვა</span>
+                  <span>
+                    {sensorScan.detections.length} აღმოჩ. · {agentReport?.replans ?? 0} გადაგ.
+                  </span>
+                </div>
+                <div>
+                  <span className="text-[#8C8A86] block font-sans text-[9px]">შეჯახება</span>
+                  <span className={collisions > 0 ? 'text-[#E5533D]' : 'text-[#5FD0C5]'}>
+                    {collisions}
+                  </span>
+                </div>
+              </div>
+
+              {runEvents.length > 0 && (
+                <div className="space-y-0.5 max-h-20 overflow-y-auto text-[10px] font-mono">
+                  {runEvents.slice(-4).map((ev, idx) => (
+                    <p
+                      key={`${ev.tSec}_${idx}`}
+                      className={
+                        ev.kind === 'collision' || ev.kind === 'fail'
+                          ? 'text-[#E5533D]'
+                          : ev.kind === 'crater' || ev.kind === 'rock' || ev.kind === 'replan'
+                            ? 'text-[#F2A541]'
+                            : 'text-[#E8EEF5]/90'
+                      }
+                    >
+                      [{ev.tSec.toFixed(1)}წმ] {ev.messageKa}
+                    </p>
+                  ))}
+                </div>
+              )}
+
+              <button
+                type="button"
+                onClick={() => {
+                  appendRunEvent('stop', 'მომხმარებელმა შეაჩერა მისია');
+                  void finalizeExecuteToReport('stopped');
+                }}
+                className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 border border-[#E5533D] bg-[#E5533D]/15 text-[#E5533D] text-xs font-semibold hover:bg-[#E5533D]/25 cursor-pointer"
+              >
+                <Square className="w-3 h-3" aria-hidden="true" />
+                <span>გაჩერება</span>
+              </button>
+            </div>
+          )}
+
+          {reportGenerating && (
+            <div className="pointer-events-auto bg-[#05070D]/95 border border-[#F2A541]/60 px-3 py-2 text-xs text-[#F2A541] font-mono">
+              იქმნება მისიის ანგარიში ტელემეტრიიდან...
+            </div>
+          )}
+
+          {/* Legacy Autonomous Agent Live Detour & Re-plan Telemetry Banner (outside Cycle Execute) */}
+          {cycleStage !== 'execute' &&
+            (autoAgentActive ||
+              (agentReport &&
+                (agentReport.localDetours > 0 || agentReport.replans > 0))) && (
             <div className="pointer-events-auto bg-[#05070D]/92 border border-[#5FD0C5]/55 px-2 sm:px-3 py-1.5 text-[10px] sm:text-[11px] space-y-0.5">
               <div className="flex items-center justify-between gap-2 text-[#5FD0C5] font-medium">
                 <span>
                   {autoAgentActive
                     ? agentReport?.detourActive
                       ? 'აგენტი: ლოკალური შემოვლა'
-                      : 'აგენტი: A* მარშრუტზე სვლა'
+                      : 'აგენტი: 10 Hz A* მართვა'
                     : 'აგენტის გავლა'}
                 </span>
                 {autoAgentActive && (
@@ -877,12 +1854,29 @@ export function MissionScreen({
               {agentReport && (
                 <div className="flex flex-wrap gap-x-2.5 text-[#E8EEF5] font-mono tabular-nums">
                   <span>A*: {agentReport.globalDistanceKm.toFixed(2)} კმ</span>
-                  <span>
-                    შემოვლა: {agentReport.localDetours} ({agentReport.localDetourMeters.toFixed(0)} მ)
-                  </span>
+                  <span>გეგმვა: {agentReport.replans}</span>
+                  <span>ქვა: {agentReport.rocksAvoided}</span>
+                  <span>კრატერი: {agentReport.craterRimsAvoided}</span>
                   <span>შეჯახება: {agentReport.collisions}</span>
                 </div>
               )}
+            </div>
+          )}
+
+          {safetyStopBanner && (
+            <div
+              role="alert"
+              className="pointer-events-auto bg-[#05070D]/95 border border-[#F2A541] px-2.5 py-2 text-[11px] text-[#F2A541] flex items-start justify-between gap-2"
+            >
+              <span>{safetyStopBanner}</span>
+              <button
+                type="button"
+                onClick={() => setSafetyStopBanner(null)}
+                className="text-[#8C8A86] hover:text-[#E8EEF5] cursor-pointer"
+                aria-label="დახურვა"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
             </div>
           )}
 
@@ -1055,12 +2049,22 @@ export function MissionScreen({
               )}
               <span>ილუსტრაციული დეტალი</span>
             </button>
+
+            <SkyControlPanel
+              skySettings={skySettings}
+              ephemeris={skyEphemeris}
+              onChangeSkySettings={onChangeSkySettings}
+              starmapError={starmapError}
+              compactButton
+              openDirection="down"
+              align="right"
+            />
           </div>
         </div>
       </div>
 
       {/* BOTTOM-LEFT: Tactical Minimap */}
-      <div className="pointer-events-none absolute bottom-24 sm:bottom-12 left-2 sm:left-2.5 z-15">
+      <div className="pointer-events-none absolute bottom-28 sm:bottom-14 left-2 sm:left-2.5 z-15">
         <div className="pointer-events-auto">
           <MissionMinimap
             patchGrid={patchGrid}
@@ -1072,20 +2076,15 @@ export function MissionScreen({
             cautionDeg={cautionDeg}
             forbiddenDeg={forbiddenDeg}
             showSlopeOverlay={showSlopeOverlay}
-            onPickGoalCell={(pt) => {
-              onChangeGoal(pt);
-              setGoalReached(false);
-              setAutoAgentActive(false);
-              setAgentPath([]);
-              setAgentPhase('idle');
-              onSaveAgentRun(null);
-            }}
+            perception={perception}
+            sensorScan={sensorScan}
+            onPickGoalCell={handleGoalPicked}
           />
         </div>
       </div>
 
       {/* BOTTOM-RIGHT (mobile & tablet <1024px): Analog Touch Joystick */}
-      <div className="lg:hidden pointer-events-none absolute bottom-24 sm:bottom-14 right-3 z-15">
+      <div className="lg:hidden pointer-events-none absolute bottom-28 sm:bottom-14 right-3 z-15">
         <div className="pointer-events-auto">
           <TouchJoystick
             disabled={paused}
@@ -1096,8 +2095,116 @@ export function MissionScreen({
         </div>
       </div>
 
-      {/* BOTTOM CONTROL DOCK + COLLAPSIBLE SIMULATION SLIDERS */}
+      {/* BOTTOM CONTROL DOCK + AI TASK CONSOLE + COLLAPSIBLE SIMULATION SLIDERS */}
       <div className="pointer-events-none absolute bottom-2 left-2.5 right-2.5 z-20 flex flex-col items-center">
+        {/* AI Georgian Task & Tool Trace Drawer */}
+        {aiDrawerOpen && (
+          <div className="pointer-events-auto mb-1.5 w-[min(100%,760px)] max-h-[55dvh] overflow-y-auto bg-[#05070D]/95 border border-[#5FD0C5]/45 p-3 space-y-2.5 text-xs">
+            <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-[#8C8A86]/20">
+              <div className="flex items-center gap-1.5 text-[#5FD0C5] font-medium">
+                <Bot className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>AI მისიის დამგეგმავი (ქართული დავალება)</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAiDrawerOpen(false)}
+                className="text-[#8C8A86] hover:text-[#E8EEF5] cursor-pointer"
+                aria-label="დავალების პანელის დახურვა"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+
+            {/* Mic-free Quick Task Chips */}
+            <div className="flex flex-wrap gap-1.5">
+              {QUICK_TASK_CHIPS.map((chip) => (
+                <button
+                  key={chip}
+                  type="button"
+                  disabled={aiBusy}
+                  onClick={() => {
+                    setTaskInput(chip);
+                    void handleSubmitAiTask(chip);
+                  }}
+                  className="px-2 py-1 text-[10px] sm:text-[11px] bg-[#0A0F1A] border border-[#8C8A86]/35 text-[#E8EEF5] hover:border-[#F2A541] hover:text-[#F2A541] rounded-sm text-left cursor-pointer disabled:opacity-45"
+                >
+                  {chip}
+                </button>
+              ))}
+            </div>
+
+            <form
+              onSubmit={(e: FormEvent) => {
+                e.preventDefault();
+                void handleSubmitAiTask();
+              }}
+              className="flex items-center gap-1.5"
+            >
+              <input
+                type="text"
+                value={taskInput}
+                onChange={(e) => setTaskInput(e.target.value)}
+                placeholder="მაგ: წადი ბორცვთან, კრატერები აარიდე..."
+                maxLength={800}
+                disabled={aiBusy}
+                className="flex-1 min-w-0 bg-[#0A0F1A] border border-[#8C8A86]/40 px-2.5 py-1.5 text-xs text-[#E8EEF5] placeholder:text-[#8C8A86] focus:outline-none focus:border-[#5FD0C5]"
+              />
+              <button
+                type="submit"
+                disabled={aiBusy || !taskInput.trim()}
+                className="inline-flex items-center gap-1 px-3 py-1.5 bg-[#5FD0C5] text-[#05070D] text-xs font-semibold rounded-sm hover:bg-[#5FD0C5]/90 disabled:opacity-45 cursor-pointer shrink-0"
+              >
+                <Send className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>გაგზავნა</span>
+              </button>
+            </form>
+
+            {aiBusy && (
+              <p className="text-[11px] text-[#F2A541] font-mono">
+                აგენტი გეგმავს...
+              </p>
+            )}
+
+            {aiError && (
+              <div
+                role="alert"
+                className="border border-[#E5533D]/55 bg-[#E5533D]/10 px-2.5 py-2 text-[11px] text-[#E8EEF5]"
+              >
+                {aiError}
+              </div>
+            )}
+
+            {aiTrace.length > 0 && (
+              <div className="space-y-1 border-t border-[#8C8A86]/20 pt-2">
+                <p className="text-[10px] text-[#8C8A86] uppercase tracking-wider">
+                  გამოძახებული ხელსაწყოები:
+                </p>
+                <div className="space-y-1 max-h-28 overflow-y-auto pr-1">
+                  {aiTrace.map((step, i) => (
+                    <div
+                      key={`${step.toolName}_${i}`}
+                      className="text-[10px] font-mono bg-[#080C15] border border-[#8C8A86]/25 px-2 py-1 flex flex-wrap items-center justify-between gap-2"
+                    >
+                      <span className={step.ok ? 'text-[#5FD0C5]' : 'text-[#E5533D]'}>
+                        {i + 1}. {step.toolName}({JSON.stringify(step.args)})
+                      </span>
+                      <span className="text-[#E8EEF5]/80 truncate max-w-full">
+                        {JSON.stringify(step.result)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {aiReply && (
+              <div className="border-t border-[#8C8A86]/20 pt-2 text-xs text-[#E8EEF5] leading-relaxed">
+                {aiReply}
+              </div>
+            )}
+          </div>
+        )}
+
         {controlsOpen && (
           <div className="pointer-events-auto mb-1.5 w-[min(100%,700px)] max-h-[65dvh] overflow-y-auto bg-[#05070D]/95 border border-[#8C8A86]/40 p-3.5 space-y-3 text-xs">
             {/* Quick Site Switcher */}
@@ -1224,6 +2331,52 @@ export function MissionScreen({
               </div>
             </div>
 
+            {/* Autonomous Constraints & Sun Angle */}
+            <div className="flex flex-wrap items-center gap-3 pt-1 border-t border-[#8C8A86]/20">
+              <label
+                htmlFor="rock-margin"
+                className="inline-flex items-center gap-1.5 text-[11px] text-[#E8EEF5] shrink-0"
+              >
+                <span>ქვების მარჟა</span>
+              </label>
+              <input
+                id="rock-margin"
+                type="range"
+                min={0.5}
+                max={4.5}
+                step={0.5}
+                value={rockMarginM}
+                onChange={(e) => setRockMarginM(Number(e.target.value))}
+                className="lunar-slider w-24"
+              />
+              <span className="font-mono tabular-nums text-[11px] text-[#5FD0C5]">
+                {rockMarginM.toFixed(1)} მ
+              </span>
+
+              <button
+                type="button"
+                onClick={() => setAvoidCraters((v) => !v)}
+                className={`px-2 py-1 border rounded-sm text-[11px] cursor-pointer ${
+                  avoidCraters
+                    ? 'border-[#5FD0C5] bg-[#5FD0C5]/12 text-[#5FD0C5]'
+                    : 'border-[#8C8A86]/35 text-[#8C8A86]'
+                }`}
+              >
+                კრატერების არიდება
+              </button>
+
+              <select
+                aria-label="დაგეგმვის რეჟიმი"
+                value={planningMode}
+                onChange={(e) => setPlanningMode(e.target.value as PlanningMode)}
+                className="bg-[#0A0F1A] border border-[#8C8A86]/35 px-2 py-1 text-[11px] text-[#E8EEF5] rounded-sm"
+              >
+                <option value="safest">ყველაზე უსაფრთხო</option>
+                <option value="balanced">დაბალანსებული</option>
+                <option value="fastest">სწრაფი</option>
+              </select>
+            </div>
+
             {/* Sun Angle & Earthshine */}
             <div className="flex flex-wrap items-center gap-3 pt-1 border-t border-[#8C8A86]/20">
               <label
@@ -1239,12 +2392,21 @@ export function MissionScreen({
                 min={2}
                 max={75}
                 step={1}
-                value={sunAngleDeg}
-                onChange={(e) => setSunAngleDeg(Number(e.target.value))}
+                value={
+                  skySettings.autoSunFromTime
+                    ? Math.max(2, Math.min(75, Math.round(skyEphemeris.sun.altitudeDeg)))
+                    : sunAngleDeg
+                }
+                onChange={(e) => {
+                  setSunAngleDeg(Number(e.target.value));
+                  onChangeSkySettings({ ...skySettings, autoSunFromTime: false });
+                }}
                 className="lunar-slider flex-1 min-w-[120px]"
               />
-              <span className="font-mono tabular-nums text-[11px] text-[#E8EEF5] w-8 text-right">
-                {sunAngleDeg}°
+              <span className="font-mono tabular-nums text-[11px] text-[#E8EEF5] w-14 text-right">
+                {skySettings.autoSunFromTime
+                  ? `${skyEphemeris.sun.altitudeDeg.toFixed(1)}°`
+                  : `${sunAngleDeg}°`}
               </span>
 
               <button
@@ -1269,12 +2431,33 @@ export function MissionScreen({
           </div>
         )}
 
+        <p className="hidden sm:block text-[9px] text-[#8C8A86]/80 mb-0.5 select-text">
+          ვარსკვლავები: NASA SVS Deep Star Maps 2020; პოზიციები: astronomy-engine
+        </p>
+
         {/* Primary Action Strip */}
         <div className="pointer-events-auto flex flex-wrap items-center justify-center gap-1 sm:gap-1.5 bg-[#05070D]/92 border border-[#8C8A86]/35 px-2 sm:px-2.5 py-1.5">
-          <span className="hidden md:inline text-[11px] text-[#8C8A86] px-1.5">
+          <span className="hidden xl:inline text-[11px] text-[#8C8A86] px-1.5">
             <span className="font-mono text-[#E8EEF5]">WASD</span>/ისრები: მართვა ·{' '}
-            <span className="font-mono text-[#E8EEF5]">R</span>: დაბრუნება
+            <span className="font-mono text-[#E8EEF5]">R</span>: დაბრუნება · დააჭირეთ რელიეფს მიზნისთვის
           </span>
+
+          <button
+            type="button"
+            aria-expanded={aiDrawerOpen}
+            onClick={() => {
+              setAiDrawerOpen((v) => !v);
+              setControlsOpen(false);
+            }}
+            className={`inline-flex items-center gap-1 sm:gap-1.5 px-2 sm:px-3 py-1 border text-[11px] sm:text-xs font-semibold rounded-sm cursor-pointer ${
+              aiDrawerOpen
+                ? 'border-[#5FD0C5] bg-[#5FD0C5]/18 text-[#5FD0C5]'
+                : 'border-[#5FD0C5]/60 text-[#5FD0C5] hover:bg-[#5FD0C5]/10'
+            }`}
+          >
+            <MessageSquare className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>AI დავალება</span>
+          </button>
 
           <button
             type="button"
@@ -1297,7 +2480,7 @@ export function MissionScreen({
                 ? 'border-[#E5533D] bg-[#E5533D]/15 text-[#E5533D]'
                 : 'border-[#5FD0C5]/65 text-[#5FD0C5] hover:bg-[#5FD0C5]/10'
             }`}
-            title="აგენტი მიჰყვება A*-ს და 15 მ სენსორით უვლის ქვებს გვერდს"
+            title="აგენტი მიჰყვება A*-ს და 10 Hz-ზე 15 მ სენსორით უვლის ქვებსა და კრატერებს"
           >
             {autoAgentActive ? (
               <Square className="w-3 h-3" aria-hidden="true" />
@@ -1329,7 +2512,10 @@ export function MissionScreen({
           <button
             type="button"
             aria-expanded={controlsOpen}
-            onClick={() => setControlsOpen((v) => !v)}
+            onClick={() => {
+              setControlsOpen((v) => !v);
+              setAiDrawerOpen(false);
+            }}
             className={`inline-flex items-center gap-1 px-2 sm:px-2.5 py-1 border text-[11px] sm:text-xs rounded-sm cursor-pointer ${
               controlsOpen
                 ? 'border-[#F2A541] text-[#F2A541]'

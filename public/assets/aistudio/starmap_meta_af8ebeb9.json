@@ -1,0 +1,6 @@
+{
+  "source": "https://svs.gsfc.nasa.gov/vis/a000000/a004800/a004851/starmap_2020_4k.exr",
+  "product": "NASA SVS Deep Star Maps 2020 (Ernie Wright)",
+  "frame": "celestial (equatorial J2000), centered at RA 0h, RA increases to the left",
+  "note": "display-stretched for screens; not photometrically calibrated"
+}

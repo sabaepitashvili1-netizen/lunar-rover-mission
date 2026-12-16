@@ -167,6 +167,23 @@ test('GET /data/moon_meta.json, moon_color.jpg, and moon_height.png serve valid 
     assert.equal(dv16.getUint32(20), 1440);
     assert.equal(heightsBuf[24], 8);
     assert.equal(heightsBuf[25], 2); // 8-bit RGB PNG
+
+    const starMetaRes = await fetch(`${baseUrl}/data/starmap_meta.json`);
+    assert.equal(starMetaRes.status, 200);
+    const starMeta = (await starMetaRes.json()) as {
+      source: string;
+      product: string;
+      frame: string;
+    };
+    assert.match(starMeta.product, /Deep Star Maps 2020/);
+    assert.match(starMeta.frame, /equatorial J2000/);
+    assert.match(starMeta.frame, /RA 0h/);
+
+    const starRes = await fetch(`${baseUrl}/data/starmap.jpg`);
+    assert.equal(starRes.status, 200);
+    assert.ok((starRes.headers.get('content-type') || '').startsWith('image/jpeg'));
+    const starBuf = new Uint8Array(await starRes.arrayBuffer());
+    assert.deepEqual(Array.from(starBuf.slice(0, 2)), [0xff, 0xd8]); // JPEG SOI
   });
 });
 
@@ -223,3 +240,111 @@ test('GET /data/site_meta.json, site_heights.png, and site_slope.png serve valid
     assert.equal(sBuf[25], 0); // 8-bit Grayscale
   });
 });
+
+test('POST /api/agent validates payload and returns clean 503 when GEMINI_API_KEY is unset', async () => {
+  await withServer(async (baseUrl) => {
+    const badRes = await fetch(`${baseUrl}/api/agent`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message: '' }),
+    });
+    assert.equal(badRes.status, 400);
+    const badJson = (await badRes.json()) as { ok: boolean; errorCode?: string };
+    assert.equal(badJson.ok, false);
+
+    const prevKey = process.env.GEMINI_API_KEY;
+    delete process.env.GEMINI_API_KEY;
+    try {
+      const noKeyRes = await fetch(`${baseUrl}/api/agent`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          message: 'წადი ბორცვთან',
+          roverState: {
+            terrain: {
+              size: 5,
+              cellMeters: 10,
+              source: 'test',
+              product: 'test',
+              heights: new Array(25).fill(0),
+            },
+          },
+        }),
+      });
+      assert.equal(noKeyRes.status, 503);
+      const noKeyJson = (await noKeyRes.json()) as {
+        ok: boolean;
+        errorCode?: string;
+        error?: string;
+      };
+      assert.equal(noKeyJson.ok, false);
+      assert.equal(noKeyJson.errorCode, 'GEMINI_NOT_CONFIGURED');
+      assert.ok(noKeyJson.error && noKeyJson.error.length > 0);
+
+      // /api/agent/health
+      const healthOff = await fetch(`${baseUrl}/api/agent/health`);
+      assert.equal(healthOff.status, 200);
+      const hOffJson = (await healthOff.json()) as {
+        ok: boolean;
+        configured: boolean;
+        ready: boolean;
+        model: string;
+      };
+      assert.equal(hOffJson.ok, true);
+      assert.equal(hOffJson.configured, false);
+      assert.equal(hOffJson.ready, false);
+
+      // /api/agent phase=report still produces honest telemetry report without GEMINI_API_KEY
+      const repRes = await fetch(`${baseUrl}/api/agent`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          phase: 'report',
+          message: 'ანგარიში',
+          roverState: {
+            siteLabel: 'Site01',
+            terrain: {
+              size: 5,
+              cellMeters: 10,
+              source: 'test',
+              product: 'test',
+              heights: new Array(25).fill(0),
+            },
+          },
+          runLog: {
+            taskText: 'ტესტური მისია',
+            siteLabel: 'Site01',
+            outcome: 'stopped',
+            planDistanceKm: 0.2,
+            actualDistanceKm: 0.1,
+            planMaxSlopeDeg: 5,
+            actualMaxSlopeDeg: 4,
+            maxSlopeLimitDeg: 20,
+            elapsedSec: 6.2,
+            collisions: 0,
+            replans: 0,
+            rocksAvoided: 1,
+            craterRimsAvoided: 0,
+            planPath: [{ x: 0, y: 0 }, { x: 4, y: 4 }],
+            actualPath: [{ x: 0, y: 0 }, { x: 2, y: 2 }],
+            gridSize: 5,
+            cellMeters: 10,
+            heights: new Array(25).fill(0),
+            goalCell: { x: 4, y: 4 },
+            events: [],
+          },
+        }),
+      });
+      assert.equal(repRes.status, 200);
+      const repJson = (await repRes.json()) as {
+        ok: boolean;
+        report?: { verdictKind: string };
+      };
+      assert.equal(repJson.ok, true);
+      assert.equal(repJson.report?.verdictKind, 'stopped_by_user');
+    } finally {
+      if (prevKey !== undefined) process.env.GEMINI_API_KEY = prevKey;
+    }
+  });
+});
+

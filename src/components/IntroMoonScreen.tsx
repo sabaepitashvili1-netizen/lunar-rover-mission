@@ -15,7 +15,7 @@ import {
   Video,
   VideoOff,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { loadMoonAssets } from '../lib/moonLoader.ts';
@@ -46,19 +46,42 @@ import {
   SITE01_CENTER,
   type LandingSite,
 } from '../lib/lunarTerrain3d.ts';
+import { computeSkyEphemeris } from '../lib/astronomySky.ts';
+import {
+  createSpaceSkyEnvironment,
+  type SpaceSkyEnvironment,
+} from '../lib/skyEnvironment3d.ts';
 import type { TerrainData } from '../lib/terrain.ts';
+import { createInitialSkySettings, type SkySettingsState } from '../types/sky.ts';
+import {
+  SkyAnnotationsLayer,
+  SkyControlPanel,
+  type SkyOverlayPoolHandle,
+} from './SkyControlPanel.tsx';
 
 interface IntroMoonScreenProps {
   terrain: TerrainData | null;
   settings: AppSettings;
+  skySettings?: SkySettingsState;
+  onChangeSkySettings?: (next: SkySettingsState) => void;
   paused: boolean;
   selectedSite: LandingSite;
   onSelectSite: (site: LandingSite) => void;
   playIntroOnMount?: boolean;
   onIntroFinished?: () => void;
   onLandAtSite: (site: LandingSite) => void;
+  onStartTaskPlan?: (taskText: string, site: LandingSite) => void;
+  onStartManualDrive?: (site: LandingSite) => void;
   onOpenSources: () => void;
 }
+
+const EXAMPLE_MISSION_CHIPS: ReadonlyArray<string> = [
+  'წადი იმ ბორცვთან, კრატერები და ციცაბო ფერდობები აარიდე',
+  'იპოვე ყველაზე უსაფრთხო გზა 5 კმ-ზე',
+  'წადი უახლოეს ვაკეზე 15° დახრილობის ზღვარში',
+];
+
+const MAX_TASK_CHARS = 800;
 
 const MAX_TRAIL_POINTS = 2500;
 const MIN_CAM_DIST = 1.06;
@@ -206,16 +229,38 @@ async function loadRoverSpriteTexture(): Promise<THREE.Texture | null> {
 export function IntroMoonScreen({
   terrain,
   settings,
+  skySettings: skySettingsProp,
+  onChangeSkySettings: onChangeSkySettingsProp,
   paused,
   selectedSite,
   onSelectSite,
   playIntroOnMount = true,
   onIntroFinished,
   onLandAtSite,
+  onStartTaskPlan,
+  onStartManualDrive,
   onOpenSources,
 }: IntroMoonScreenProps) {
+  const [fallbackSkySettings, setFallbackSkySettings] = useState<SkySettingsState>(() =>
+    createInitialSkySettings()
+  );
+  const skySettings = skySettingsProp ?? fallbackSkySettings;
+  const onChangeSkySettings = onChangeSkySettingsProp ?? setFallbackSkySettings;
+
+  const skyEphemeris = useMemo(
+    () =>
+      computeSkyEphemeris(
+        skySettings.timeMs,
+        selectedSite.latDeg,
+        selectedSite.lonDeg
+      ),
+    [skySettings.timeMs, selectedSite.latDeg, selectedSite.lonDeg]
+  );
+
   const mountRef = useRef<HTMLDivElement | null>(null);
   const poleLabelRef = useRef<HTMLDivElement | null>(null);
+  const skyOverlayPoolRef = useRef<SkyOverlayPoolHandle | null>(null);
+  const taskInputRef = useRef<HTMLInputElement | null>(null);
   const triggerLandingRef = useRef<(() => void) | null>(null);
   const zoomStepRef = useRef<((factor: number) => void) | null>(null);
   const resetViewRef = useRef<(() => void) | null>(null);
@@ -234,7 +279,12 @@ export function IntroMoonScreen({
   settingsRef.current = settings;
   const pausedRef = useRef(paused);
   pausedRef.current = paused;
+  const skySettingsRef = useRef(skySettings);
+  skySettingsRef.current = skySettings;
+  const skyEphemerisRef = useRef(skyEphemeris);
+  skyEphemerisRef.current = skyEphemeris;
 
+  const [starmapError, setStarmapError] = useState<string | null>(null);
   const [loadStatus, setLoadStatus] = useState<'loading' | 'ready' | 'error'>(
     'loading'
   );
@@ -257,11 +307,49 @@ export function IntroMoonScreen({
     null
   );
 
-  // Intro cinema phase: fade (3s from black) -> briefing (skippable Georgian crawl) -> done
-  const [introPhase, setIntroPhase] = useState<'waiting' | 'fade' | 'briefing' | 'done'>(
+  // Optional 4-second skippable briefing before Mission Control command screen
+  const [introPhase, setIntroPhase] = useState<'waiting' | 'briefing' | 'done'>(
     playIntroOnMount ? 'waiting' : 'done'
   );
   const [fadeVeilOpaque, setFadeVeilOpaque] = useState(playIntroOnMount);
+
+  // Mission Control command input + live agent status
+  const [taskText, setTaskText] = useState('');
+  const [taskHint, setTaskHint] = useState<string | null>(null);
+  const [trimNotice, setTrimNotice] = useState<string | null>(null);
+  const [globeToolsOpen, setGlobeToolsOpen] = useState(false);
+  const [agentHealth, setAgentHealth] = useState<{
+    checked: boolean;
+    ready: boolean;
+    reason?: string;
+  }>({ checked: false, ready: true });
+
+  useEffect(() => {
+    let cancelled = false;
+    fetch('/api/agent/health', { cache: 'no-store' })
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error('health_failed'))))
+      .then((d: { ready?: boolean; reason?: string }) => {
+        if (!cancelled) {
+          setAgentHealth({
+            checked: true,
+            ready: d.ready === true,
+            reason: d.reason,
+          });
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setAgentHealth({
+            checked: true,
+            ready: false,
+            reason: 'აგენტის სერვერთან კავშირი ვერ დამყარდა.',
+          });
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   // Free driving state
   const [freeDriveActive, setFreeDriveActive] = useState(false);
@@ -308,7 +396,7 @@ export function IntroMoonScreen({
     onIntroFinishedRef.current?.();
   }, []);
 
-  // Trigger 3-second fade from black + briefing crawl once scene data is ready
+  // Trigger optional 4-second skippable briefing once scene data is ready
   useEffect(() => {
     if (loadStatus !== 'ready' || introPhase !== 'waiting') return;
 
@@ -321,40 +409,28 @@ export function IntroMoonScreen({
       return;
     }
 
-    setIntroPhase('fade');
+    setIntroPhase('briefing');
     setFadeVeilOpaque(true);
 
     const rafId = window.requestAnimationFrame(() => {
       setFadeVeilOpaque(false);
     });
 
-    const fadeTimer = window.setTimeout(() => {
-      setIntroPhase((cur) => (cur === 'fade' ? 'briefing' : cur));
-    }, 3000);
+    const doneTimer = window.setTimeout(() => {
+      skipIntro();
+    }, 4000);
 
     return () => {
       window.cancelAnimationFrame(rafId);
-      window.clearTimeout(fadeTimer);
+      window.clearTimeout(doneTimer);
     };
   }, [loadStatus, introPhase, playIntroOnMount, skipIntro]);
-
-  // Auto-finish briefing crawl after reading time unless user skips earlier
-  useEffect(() => {
-    if (introPhase !== 'briefing') return;
-    const doneTimer = window.setTimeout(() => {
-      skipIntro();
-    }, 13500);
-    return () => window.clearTimeout(doneTimer);
-  }, [introPhase, skipIntro]);
 
   // Keyboard listener for skipping intro & WASD/Arrows driving
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (pausedRef.current) return;
-      if (
-        (introPhase === 'fade' || introPhase === 'briefing') &&
-        (e.key === ' ')
-      ) {
+      if (introPhase === 'briefing' && e.key === ' ') {
         e.preventDefault();
         skipIntro();
         return;
@@ -457,8 +533,7 @@ export function IntroMoonScreen({
     let colorTexture: THREE.Texture | null = null;
     let heightTexture: THREE.DataTexture | null = null;
     let normalTexture: THREE.DataTexture | null = null;
-    let starGeo: THREE.BufferGeometry | null = null;
-    let starMat: THREE.PointsMaterial | null = null;
+    let skyEnv: SpaceSkyEnvironment | null = null;
     let moonGeo: THREE.SphereGeometry | null = null;
     let moonMat: THREE.MeshStandardMaterial | null = null;
     let depthMat: THREE.MeshDepthMaterial | null = null;
@@ -548,13 +623,22 @@ export function IntroMoonScreen({
 
       const w = mount.clientWidth || window.innerWidth;
       const h = mount.clientHeight || window.innerHeight;
-      const camera = new THREE.PerspectiveCamera(42, w / h, 0.01, 120);
+      const camera = new THREE.PerspectiveCamera(42, w / h, 0.01, 260);
       camera.position.copy(DEFAULT_CAM_POS);
 
       // Single strong directional Sun casting hard lunar relief shadows + very low ambient
       const sunLight = new THREE.DirectionalLight(0xfff7ea, 3.35);
-      const initSunPos = computeSunPositionFromAngle(sunAngleRef.current, 6.5);
-      sunLight.position.set(initSunPos.x, initSunPos.y, initSunPos.z);
+      const initEphem = skyEphemerisRef.current;
+      if (skySettingsRef.current.autoSunFromTime) {
+        sunLight.position.set(
+          initEphem.sun.dirMoon.x * 6.5,
+          initEphem.sun.dirMoon.y * 6.5,
+          initEphem.sun.dirMoon.z * 6.5
+        );
+      } else {
+        const initSunPos = computeSunPositionFromAngle(sunAngleRef.current, 6.5);
+        sunLight.position.set(initSunPos.x, initSunPos.y, initSunPos.z);
+      }
       sunLight.castShadow = true;
       sunLight.shadow.mapSize.set(isSoftwareGl ? 1024 : 2048, isSoftwareGl ? 1024 : 2048);
       sunLight.shadow.camera.near = 1.5;
@@ -570,36 +654,14 @@ export function IntroMoonScreen({
       const ambientLight = new THREE.AmbientLight(0xcdd8e8, 0.025);
       scene.add(ambientLight);
 
-      // Dense, subtle deep-space starfield
-      const starCount = 2800;
-      const starPos = new Float32Array(starCount * 3);
-      const starColors = new Float32Array(starCount * 3);
-      for (let i = 0; i < starCount; i++) {
-        const theta = Math.random() * Math.PI * 2;
-        const phi = Math.acos(2 * Math.random() - 1);
-        const r = 24 + Math.random() * 20;
-        starPos[i * 3] = r * Math.sin(phi) * Math.cos(theta);
-        starPos[i * 3 + 1] = r * Math.cos(phi);
-        starPos[i * 3 + 2] = r * Math.sin(phi) * Math.sin(theta);
-
-        const brightness = 0.42 + Math.random() * 0.58;
-        starColors[i * 3] = brightness * 0.94;
-        starColors[i * 3 + 1] = brightness * 0.96;
-        starColors[i * 3 + 2] = brightness;
-      }
-      starGeo = new THREE.BufferGeometry();
-      starGeo.setAttribute('position', new THREE.BufferAttribute(starPos, 3));
-      starGeo.setAttribute('color', new THREE.BufferAttribute(starColors, 3));
-      starMat = new THREE.PointsMaterial({
-        size: 0.055,
-        sizeAttenuation: true,
-        vertexColors: true,
-        transparent: true,
-        opacity: 0.72,
+      // Physically-based NASA SVS 2020 Starmap + Sun Disc + Phased Earth + Planets
+      skyEnv = createSpaceSkyEnvironment(scene, renderer, {
+        mode: 'globe',
+        skyDistance: 85,
+        onStarmapError: (msg) => {
+          if (!disposed) setStarmapError(msg);
+        },
       });
-      const stars = new THREE.Points(starGeo, starMat);
-      stars.frustumCulled = false;
-      scene.add(stars);
 
       // Build Moon sphere textures from real NASA LRO LOLA + CGI Moon Kit files
       const maxAniso = renderer.capabilities.getMaxAnisotropy();
@@ -1244,11 +1306,23 @@ export function IntroMoonScreen({
           }
         }
 
-        // Update directional sun position when slider moves
-        if (sunAngleRef.current !== lastSunAngle) {
-          lastSunAngle = sunAngleRef.current;
-          const sp = computeSunPositionFromAngle(lastSunAngle, 6.5);
+        // Update directional sun position: either astronomy-engine Moon-fixed vector or manual slider override
+        const curSkySettings = skySettingsRef.current;
+        const curEphem = skyEphemerisRef.current;
+        const sunDirWorld = _siteDir;
+        if (curSkySettings.autoSunFromTime) {
+          sunDirWorld
+            .set(curEphem.sun.dirMoon.x, curEphem.sun.dirMoon.y, curEphem.sun.dirMoon.z)
+            .applyQuaternion(moonGroup.quaternion)
+            .normalize();
+          sunLight.position.copy(sunDirWorld).multiplyScalar(6.5);
+        } else {
+          if (sunAngleRef.current !== lastSunAngle) {
+            lastSunAngle = sunAngleRef.current;
+          }
+          const sp = computeSunPositionFromAngle(sunAngleRef.current, 6.5);
           sunLight.position.set(sp.x, sp.y, sp.z);
+          sunDirWorld.set(sp.x, sp.y, sp.z).normalize();
         }
 
         if (!reducedMotion && !pausedRef.current && pulseMat) {
@@ -1408,6 +1482,9 @@ export function IntroMoonScreen({
           }
         }
 
+        const cw = mount.clientWidth || window.innerWidth;
+        const ch = mount.clientHeight || window.innerHeight;
+
         // Update 2D projected selected landing site coordinate label cleanly
         const labelEl = poleLabelRef.current;
         if (labelEl) {
@@ -1417,8 +1494,6 @@ export function IntroMoonScreen({
           _toCam.copy(camera.position).sub(_poleWorld).normalize();
           const facingCamera = _toCam.dot(_poleWorld) > -0.05;
           _poleNdc.copy(_poleWorld).project(camera);
-          const cw = mount.clientWidth || window.innerWidth;
-          const ch = mount.clientHeight || window.innerHeight;
           const sx = (_poleNdc.x * 0.5 + 0.5) * cw;
           const sy = (-_poleNdc.y * 0.5 + 0.5) * ch;
           if (
@@ -1435,6 +1510,30 @@ export function IntroMoonScreen({
           } else {
             labelEl.style.opacity = '0';
           }
+        }
+
+        // Update infinite space sky sphere, Sun disc & glare, Earth phase, planets & debug stars
+        if (skyEnv) {
+          const sunOverride = curSkySettings.autoSunFromTime
+            ? undefined
+            : sunLight.position.clone().normalize();
+          const skyLabels = skyEnv.update({
+            camera,
+            viewportWidth: cw,
+            viewportHeight: ch,
+            pixelRatio: currentPixelRatio,
+            ephemeris: curEphem,
+            skySettings: curSkySettings,
+            worldFromBaseQuat: moonGroup.quaternion,
+            sunDirWorldOverride: sunOverride,
+            isDirOccluded: (dirWorld) => {
+              const b = camera.position.dot(dirWorld);
+              if (b >= 0) return false;
+              const d2 = camera.position.lengthSq() - b * b;
+              return d2 < 0.985 * 0.985;
+            },
+          });
+          skyOverlayPoolRef.current?.update(skyLabels);
         }
 
         renderer.render(scene, camera);
@@ -1470,8 +1569,7 @@ export function IntroMoonScreen({
       if (frameId) window.cancelAnimationFrame(frameId);
       if (timeoutId) window.clearTimeout(timeoutId);
       controls?.dispose();
-      starGeo?.dispose();
-      starMat?.dispose();
+      skyEnv?.dispose();
       moonGeo?.dispose();
       moonMat?.dispose();
       depthMat?.dispose();
@@ -1575,6 +1673,35 @@ export function IntroMoonScreen({
     moonMeta?.radiusKm ?? 1737.4
   );
 
+  const handleTaskChange = (nextRaw: string) => {
+    setTaskHint(null);
+    if (nextRaw.length > MAX_TASK_CHARS) {
+      setTaskText(nextRaw.slice(0, MAX_TASK_CHARS));
+      setTrimNotice(`დავალება შემოკლდა ${MAX_TASK_CHARS} სიმბოლომდე.`);
+    } else {
+      setTaskText(nextRaw);
+      setTrimNotice(null);
+    }
+  };
+
+  const handleTaskSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    const cleaned = taskText.trim();
+    if (!cleaned) {
+      setTaskHint('გთხოვთ შეიყვანოთ მისიის დავალება ან აირჩიოთ ქვემოთ მოცემული ნიმუში.');
+      taskInputRef.current?.focus();
+      return;
+    }
+    const finalTask =
+      cleaned.length > MAX_TASK_CHARS ? cleaned.slice(0, MAX_TASK_CHARS) : cleaned;
+    if (introPhase !== 'done') skipIntro();
+    if (onStartTaskPlan) {
+      onStartTaskPlan(finalTask, selectedSite);
+    } else {
+      onLandAtSiteRef.current(selectedSite);
+    }
+  };
+
   return (
     <section
       className={`relative w-full flex-1 min-h-0 bg-[#020308] overflow-hidden transition-opacity duration-300 ${
@@ -1610,11 +1737,14 @@ export function IntroMoonScreen({
         </>
       )}
 
+      {/* Projected Earth, Planet & Star Calibration Annotations */}
+      <SkyAnnotationsLayer poolRef={skyOverlayPoolRef} />
+
       {/* Selected landing site projected coordinate label */}
       <div
         ref={poleLabelRef}
         style={{ opacity: 0 }}
-        className="pointer-events-none absolute top-0 left-0 z-10 px-2 py-1 bg-[#05070D]/90 border border-[#F2A541]/60 text-[11px] text-[#E8EEF5] whitespace-nowrap transition-opacity duration-150"
+        className="pointer-events-none absolute top-0 left-0 z-10 px-2 py-0.5 bg-[#05070D]/80 border-b border-[#F2A541]/60 text-[11px] text-[#E8EEF5] whitespace-nowrap transition-opacity duration-150"
       >
         <span className="text-[#F2A541] font-medium">{selectedSite.label}</span>{' '}
         <span className="font-mono tabular-nums text-[#E8EEF5]">
@@ -1632,7 +1762,7 @@ export function IntroMoonScreen({
                 {loadProgress.percent}%
               </span>
             </div>
-            <div className="w-full h-1.5 bg-[#8C8A86]/25 overflow-hidden">
+            <div className="w-full h-1 bg-[#8C8A86]/25 overflow-hidden">
               <div
                 className="h-full bg-[#F2A541] transition-all duration-150"
                 style={{ width: `${Math.max(4, loadProgress.percent)}%` }}
@@ -1690,160 +1820,279 @@ export function IntroMoonScreen({
         </div>
       )}
 
-      {/* 3-second fade from pure black */}
-      {loadStatus === 'ready' && introPhase === 'fade' && (
-        <div
-          aria-hidden="true"
-          className={`pointer-events-none absolute inset-0 z-25 bg-black transition-opacity duration-[3000ms] ease-out ${
-            fadeVeilOpaque ? 'opacity-100' : 'opacity-0'
-          }`}
-        />
-      )}
-
-      {/* Skippable Georgian Mission-Briefing Text Crawl */}
+      {/* Optional 4-second skippable Mission Control briefing */}
       {loadStatus === 'ready' && introPhase === 'briefing' && (
         <div
           role="region"
           aria-label="მისიის ბრიფინგი"
-          className="pointer-events-none absolute inset-x-3 bottom-[228px] sm:bottom-[155px] z-20 flex justify-center"
+          className={`absolute inset-0 z-25 flex flex-col items-center justify-center px-6 text-center transition-opacity duration-700 ${
+            fadeVeilOpaque ? 'bg-black opacity-100' : 'bg-black/55 opacity-100'
+          }`}
         >
-          <div className="pointer-events-auto w-[min(94vw,560px)] bg-[#05070D]/88 border border-[#8C8A86]/35 px-4 py-3.5 space-y-2.5">
-            <div className="flex items-center justify-between gap-3 border-b border-[#8C8A86]/20 pb-2">
-              <span className="text-xs font-semibold text-[#F2A541]">
-                მისიის ბრიფინგი
-              </span>
-              <button
-                type="button"
-                onClick={skipIntro}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1 border border-[#8C8A86]/40 text-xs text-[#E8EEF5] hover:border-[#F2A541] hover:text-[#F2A541] rounded-sm transition-colors cursor-pointer"
-              >
-                <span>გამოტოვება</span>
-                <FastForward className="w-3 h-3" aria-hidden="true" />
-              </button>
+          <div className="max-w-lg w-full space-y-4">
+            <p className="font-mono text-[11px] uppercase tracking-[0.2em] text-[#8C8A86]">
+              MISSION CONTROL · LRO LOLA
+            </p>
+            <div className="space-y-1.5 text-sm sm:text-base text-[#E8EEF5] leading-relaxed">
+              {briefingLines.slice(0, 3).map((line, i) => (
+                <p key={i} className={i === 0 ? 'font-semibold text-lg text-[#E8EEF5]' : 'text-[#8C8A86] text-xs sm:text-sm'}>
+                  {line}
+                </p>
+              ))}
             </div>
-
-            <div className="h-24 sm:h-28 overflow-hidden relative [mask-image:linear-gradient(to_bottom,transparent,black_18%,black_82%,transparent)]">
-              <div className="lunar-briefing-crawl space-y-2 text-xs sm:text-sm text-[#E8EEF5]/95 leading-relaxed">
-                {briefingLines.map((line, i) => (
-                  <p key={i} className={i === 0 ? 'font-semibold text-[#E8EEF5]' : ''}>
-                    {line}
-                  </p>
-                ))}
-              </div>
-            </div>
+            <button
+              type="button"
+              onClick={skipIntro}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-[#8C8A86]/45 text-xs text-[#E8EEF5] hover:border-[#F2A541] hover:text-[#F2A541] transition-colors cursor-pointer"
+            >
+              <span>გამოტოვება</span>
+              <FastForward className="w-3 h-3" aria-hidden="true" />
+            </button>
           </div>
         </div>
       )}
 
-      {/* Top HUD: Left mode/meta, Right + / - / Reset camera buttons */}
+      {/* Top unobtrusive corner strip: Selected coordinates (Left) + Zoom controls (Right) */}
       {loadStatus === 'ready' && (
         <div className="pointer-events-none absolute top-3 left-3 right-3 z-15 flex items-start justify-between gap-2">
-          <div className="pointer-events-auto flex-1 min-w-0 bg-[#05070D]/86 border border-[#8C8A86]/30 px-3 sm:px-3.5 py-2 sm:py-2.5 max-w-[360px]">
+          <div className="pointer-events-auto flex flex-col gap-0.5 text-[11px] text-[#E8EEF5]/90">
             {freeDriveActive ? (
-              <div className="space-y-1">
-                <div className="flex items-center justify-between gap-2">
-                  <h1 className="text-sm sm:text-base font-semibold text-[#E8EEF5] truncate">
-                    თავისუფალი ტარება
-                  </h1>
-                  <span className="text-[11px] text-[#5FD0C5] shrink-0">3D გლობუსი</span>
-                </div>
-                <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-[#E8EEF5]">
-                  <span>
-                    განედი:{' '}
-                    <span className="font-mono tabular-nums">{latLabel}</span>
-                  </span>
-                  <span>
-                    გრძედი:{' '}
-                    <span className="font-mono tabular-nums">{lonLabel}</span>
-                  </span>
-                  <span>
-                    მანძილი:{' '}
-                    <span className="font-mono tabular-nums">
-                      {formatDistanceValue(telemetry.distanceKm, settings.units, 1)}
-                    </span>{' '}
-                    <span className="text-[#8C8A86]">
-                      {getDistanceUnitLabel(settings.units)}
-                    </span>
-                  </span>
-                  <span>
-                    სიმაღლე:{' '}
-                    <span className="font-mono tabular-nums">
-                      {formatElevationValue(telemetry.elevationMeters, settings.units, 0)}
-                    </span>{' '}
-                    <span className="text-[#8C8A86]">
-                      {getElevationUnitLabel(settings.units)}
-                    </span>
-                  </span>
-                </div>
+              <div className="bg-[#05070D]/80 border-l-2 border-[#5FD0C5] pl-2.5 pr-3 py-1 space-y-0.5">
+                <p className="text-[#5FD0C5] font-medium">3D გლობუსი · თავისუფალი ტარება</p>
+                <p className="font-mono tabular-nums text-[10px] sm:text-[11px]">
+                  {latLabel} · {lonLabel} ·{' '}
+                  {formatDistanceValue(telemetry.distanceKm, settings.units, 1)}{' '}
+                  {getDistanceUnitLabel(settings.units)} ·{' '}
+                  {formatElevationValue(telemetry.elevationMeters, settings.units, 0)}{' '}
+                  {getElevationUnitLabel(settings.units)}
+                </p>
               </div>
             ) : (
-              <div className="space-y-1">
-                <h1 className="text-sm sm:text-base font-semibold text-[#E8EEF5] truncate">
-                  {selectedSite.label}
-                </h1>
-                <p className="text-[11px] text-[#E8EEF5]/90 font-mono tabular-nums">
+              <div className="pl-1 space-y-0.5">
+                <p className="text-xs font-medium text-[#E8EEF5]">{selectedSite.label}</p>
+                <p className="text-[11px] font-mono tabular-nums text-[#8C8A86]">
                   {siteLatLabel} · {siteLonLabel}
                   {selectedElevationMeters !== null && (
                     <>
                       {' '}·{' '}
                       {formatElevationValue(selectedElevationMeters, settings.units, 0)}{' '}
-                      <span className="font-sans text-[#8C8A86]">
-                        {getElevationUnitLabel(settings.units)}
-                      </span>
+                      {getElevationUnitLabel(settings.units)}
                     </>
                   )}
-                </p>
-                <p className="text-[11px] text-[#8C8A86] truncate">
-                  {siteInSite5m
-                    ? '5 მ რუკა; პიქსელების ~90% ინტერპოლირებულია'
-                    : siteInSouthPole
-                      ? 'ზონა: 80 მ რეალური LOLA · დააწექით გლობუსს წერტილის შესაცვლელად'
-                      : 'ზონა: LOLA 16-ბიტიანი · დააწექით გლობუსს ნებისმიერ ადგილას'}
+                  <span className="hidden sm:inline text-[#8C8A86]/80">
+                    {' '}·{' '}
+                    {siteInSite5m
+                      ? '5 მ რუკა'
+                      : siteInSouthPole
+                        ? '80 მ LOLA'
+                        : 'გლობალური LOLA'}
+                  </span>
                 </p>
               </div>
             )}
           </div>
 
-          <div className="pointer-events-auto shrink-0 flex items-center border border-[#8C8A86]/35 bg-[#05070D]/90">
-            <button
-              type="button"
-              disabled={landingState !== 'idle'}
-              onClick={() => zoomStepRef.current?.(0.78)}
-              aria-label="მთვარის გადიდება"
-              title="გადიდება"
-              className="w-9 h-9 sm:w-10 sm:h-10 flex items-center justify-center text-[#E8EEF5] hover:bg-white/10 disabled:opacity-40 transition-colors cursor-pointer"
-            >
-              <Plus className="w-4 h-4" />
-            </button>
-            <button
-              type="button"
-              disabled={landingState !== 'idle'}
-              onClick={() => zoomStepRef.current?.(1.28)}
-              aria-label="მთვარის დაშორება"
-              title="დაშორება"
-              className="w-9 h-9 sm:w-10 sm:h-10 flex items-center justify-center border-l border-[#8C8A86]/25 text-[#E8EEF5] hover:bg-white/10 disabled:opacity-40 transition-colors cursor-pointer"
-            >
-              <Minus className="w-4 h-4" />
-            </button>
-            <button
-              type="button"
-              disabled={landingState !== 'idle'}
-              onClick={() => resetViewRef.current?.()}
-              aria-label="ხედის განულება"
-              title="ხედის განულება"
-              className="w-9 h-9 sm:w-10 sm:h-10 flex items-center justify-center border-l border-[#8C8A86]/25 text-[#8C8A86] hover:text-[#E8EEF5] hover:bg-white/10 disabled:opacity-40 transition-colors cursor-pointer"
-            >
-              <RotateCcw className="w-4 h-4" />
-            </button>
+          <div className="pointer-events-auto shrink-0 flex items-center gap-1.5">
+            <SkyControlPanel
+              skySettings={skySettings}
+              ephemeris={skyEphemeris}
+              onChangeSkySettings={onChangeSkySettings}
+              starmapError={starmapError}
+              openDirection="down"
+              align="right"
+            />
+
+            <div className="flex items-center border border-[#8C8A86]/35 bg-[#05070D]/80">
+              <button
+                type="button"
+                disabled={landingState !== 'idle'}
+                onClick={() => zoomStepRef.current?.(0.78)}
+                aria-label="მთვარის გადიდება"
+                title="გადიდება"
+                className="w-8 h-8 sm:w-9 sm:h-9 flex items-center justify-center text-[#E8EEF5] hover:bg-white/10 disabled:opacity-40 transition-colors cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                disabled={landingState !== 'idle'}
+                onClick={() => zoomStepRef.current?.(1.28)}
+                aria-label="მთვარის დაშორება"
+                title="დაშორება"
+                className="w-8 h-8 sm:w-9 sm:h-9 flex items-center justify-center border-l border-[#8C8A86]/25 text-[#E8EEF5] hover:bg-white/10 disabled:opacity-40 transition-colors cursor-pointer"
+              >
+                <Minus className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                disabled={landingState !== 'idle'}
+                onClick={() => resetViewRef.current?.()}
+                aria-label="ხედის განულება"
+                title="ხედის განულება"
+                className="w-8 h-8 sm:w-9 sm:h-9 flex items-center justify-center border-l border-[#8C8A86]/25 text-[#8C8A86] hover:text-[#E8EEF5] hover:bg-white/10 disabled:opacity-40 transition-colors cursor-pointer"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+              </button>
+            </div>
           </div>
         </div>
       )}
 
-      {/* Bottom Dock + Footer Credit */}
-      {loadStatus === 'ready' && (
-        <div className="pointer-events-none absolute bottom-2 left-2 right-2 z-15 flex flex-col items-center gap-1.5">
-          <div className="pointer-events-auto w-[min(100%,620px)] bg-[#05070D]/90 border border-[#8C8A86]/35 px-3 sm:px-4 py-2.5 space-y-2.5">
-            {/* Sun angle slider for reading crater shadows and terrain relief */}
+      {/* CENTERPIECE: Calm, cardless "Mission Control" Command Stage (lower half on 375px so Moon shows clearly above) */}
+      {loadStatus === 'ready' && introPhase === 'done' && !freeDriveActive && (
+        <div className="pointer-events-none absolute inset-x-0 bottom-14 sm:inset-0 sm:pb-12 z-15 flex flex-col justify-end sm:justify-center items-center px-4 sm:px-6">
+          <div className="pointer-events-auto w-full max-w-[660px] space-y-4">
+            {/* Live Agent Status Indicator (clean text-first hairline status, no glowing/pulsing pill) */}
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
+              <span
+                className={`inline-flex items-center gap-2 ${
+                  !agentHealth.checked
+                    ? 'text-[#8C8A86]'
+                    : agentHealth.ready
+                      ? 'text-[#5FD0C5]'
+                      : 'text-[#E5533D]'
+                }`}
+              >
+                <span
+                  aria-hidden="true"
+                  className={`inline-block w-1.5 h-1.5 ${
+                    !agentHealth.checked
+                      ? 'bg-[#8C8A86]'
+                      : agentHealth.ready
+                        ? 'bg-[#5FD0C5]'
+                        : 'bg-[#E5533D]'
+                  }`}
+                />
+                <span>
+                  {!agentHealth.checked
+                    ? 'აგენტის შემოწმება...'
+                    : agentHealth.ready
+                      ? 'აგენტი მზადაა'
+                      : 'აგენტი მიუწვდომელია — ხელმისაწვდომია ხელით ტარება'}
+                </span>
+              </span>
+
+              <span className="text-[#8C8A86] hidden sm:inline">
+                დააწექით მთვარეს დაშვების წერტილის ასარჩევად
+              </span>
+            </div>
+
+            {/* Primary Command Input & Action Row — NO card box, NO gradient, thin 1px hairlines */}
+            <form onSubmit={handleTaskSubmit} className="space-y-2.5">
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-end gap-2.5 border-b border-[#8C8A86]/50 pb-2 focus-within:border-[#F2A541] transition-colors bg-[#05070D]/45 sm:bg-[#05070D]/35 px-1">
+                <input
+                  ref={taskInputRef}
+                  type="text"
+                  value={taskText}
+                  onChange={(e) => handleTaskChange(e.target.value)}
+                  placeholder="რა მისია გვაქვს დღეს?"
+                  aria-label="მისიის დავალება ქართულ ენაზე"
+                  disabled={landingState !== 'idle'}
+                  className="flex-1 min-w-0 bg-transparent py-2.5 px-1 text-base sm:text-lg text-[#E8EEF5] placeholder:text-[#8C8A86] focus:outline-none"
+                />
+
+                <div className="flex items-center gap-2 shrink-0">
+                  {agentHealth.checked && !agentHealth.ready && (
+                    <button
+                      type="button"
+                      disabled={landingState !== 'idle'}
+                      onClick={() => {
+                        if (onStartManualDrive) {
+                          onStartManualDrive(selectedSite);
+                        } else {
+                          triggerLandingRef.current?.();
+                        }
+                      }}
+                      className="flex-1 sm:flex-initial px-3.5 py-2.5 border border-[#8C8A86]/60 text-xs sm:text-sm font-medium text-[#E8EEF5] hover:border-[#E8EEF5] transition-colors whitespace-nowrap cursor-pointer"
+                    >
+                      ხელით ტარება
+                    </button>
+                  )}
+
+                  <button
+                    type="submit"
+                    disabled={landingState !== 'idle'}
+                    className="flex-1 sm:flex-initial px-5 py-2.5 bg-[#F2A541] text-[#05070D] text-xs sm:text-sm font-semibold hover:bg-[#F2A541]/90 disabled:opacity-45 transition-colors whitespace-nowrap cursor-pointer"
+                  >
+                    გეგმის შედგენა
+                  </button>
+                </div>
+              </div>
+
+              {taskHint && (
+                <p role="status" className="text-xs text-[#F2A541]">
+                  {taskHint}
+                </p>
+              )}
+
+              {trimNotice && (
+                <p role="status" className="text-xs font-mono text-[#8C8A86]">
+                  {trimNotice}
+                </p>
+              )}
+            </form>
+
+            {/* 3 Example Chips that fill the input (zero candy pills, hairline text actions) */}
+            <div
+              className="flex flex-col sm:flex-row sm:flex-wrap items-stretch sm:items-center gap-1.5 sm:gap-2"
+              aria-label="დავალების ნიმუშები"
+            >
+              {EXAMPLE_MISSION_CHIPS.map((chip) => (
+                <button
+                  key={chip}
+                  type="button"
+                  disabled={landingState !== 'idle'}
+                  onClick={() => {
+                    setTaskText(chip);
+                    setTaskHint(null);
+                    setTrimNotice(null);
+                    taskInputRef.current?.focus();
+                  }}
+                  className="text-left px-2.5 py-1.5 border border-[#8C8A86]/30 bg-[#05070D]/55 text-[11px] sm:text-xs text-[#E8EEF5]/90 hover:border-[#E8EEF5]/70 hover:text-white transition-colors cursor-pointer"
+                >
+                  {chip}
+                </button>
+              ))}
+            </div>
+
+            {/* Quiet data provenance line + unobtrusive manual drive link */}
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] sm:text-[11px] text-[#8C8A86]">
+              <span>
+                LRO LOLA · ვარსკვლავები: NASA SVS Deep Star Maps 2020; პოზიციები: astronomy-engine
+              </span>
+              <div className="flex items-center gap-4">
+                <button
+                  type="button"
+                  disabled={landingState !== 'idle'}
+                  onClick={() => {
+                    if (onStartManualDrive) {
+                      onStartManualDrive(selectedSite);
+                    } else {
+                      triggerLandingRef.current?.();
+                    }
+                  }}
+                  className="text-[#8C8A86] hover:text-[#E8EEF5] border-b border-transparent hover:border-[#8C8A86] transition-colors cursor-pointer"
+                >
+                  ხელით ტარება
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setGlobeToolsOpen((v) => !v)}
+                  className="text-[#8C8A86] hover:text-[#E8EEF5] border-b border-transparent hover:border-[#8C8A86] transition-colors cursor-pointer"
+                >
+                  {globeToolsOpen ? 'დამალვა' : 'დაშვების წერტილები · მზე'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Optional secondary Globe Controls Dock (when toggled or during Globe Free Drive) */}
+      {loadStatus === 'ready' && introPhase === 'done' && (globeToolsOpen || freeDriveActive) && (
+        <div className="pointer-events-none absolute bottom-2 left-2 right-2 z-20 flex flex-col items-center gap-1.5">
+          <div className="pointer-events-auto w-[min(100%,640px)] bg-[#05070D]/92 border border-[#8C8A86]/35 px-3 sm:px-4 py-2.5 space-y-2">
+            {/* Sun angle slider */}
             <div className="flex items-center gap-3">
               <label
                 htmlFor="sun-angle-slider"
@@ -1860,11 +2109,14 @@ export function IntroMoonScreen({
                 step={1}
                 disabled={landingState !== 'idle'}
                 value={sunAngleDeg}
-                onChange={(e) => setSunAngleDeg(Number(e.target.value))}
+                onChange={(e) => {
+                  setSunAngleDeg(Number(e.target.value));
+                  onChangeSkySettings({ ...skySettings, autoSunFromTime: false });
+                }}
                 className="lunar-slider flex-1 min-w-0"
               />
-              <span className="font-mono tabular-nums text-xs text-[#E8EEF5] w-9 text-right shrink-0">
-                {sunAngleDeg}°
+              <span className="font-mono tabular-nums text-xs text-[#E8EEF5] w-14 text-right shrink-0">
+                {skySettings.autoSunFromTime ? 'ავტო' : `${sunAngleDeg}°`}
               </span>
             </div>
 
@@ -1874,7 +2126,7 @@ export function IntroMoonScreen({
                   <button
                     type="button"
                     aria-label="მარცხნივ მოხვევა"
-                    className="h-10 min-w-[44px] px-2 flex items-center justify-center border border-[#8C8A86]/40 bg-[#05070D] text-[#E8EEF5] hover:border-[#E8EEF5] active:bg-white/15 rounded-sm select-none touch-none cursor-pointer"
+                    className="h-9 min-w-[40px] px-2 flex items-center justify-center border border-[#8C8A86]/40 bg-[#05070D] text-[#E8EEF5] hover:border-[#E8EEF5] select-none touch-none cursor-pointer"
                     {...bindHoldButton('left')}
                   >
                     <ArrowLeft className="w-4 h-4" />
@@ -1882,7 +2134,7 @@ export function IntroMoonScreen({
                   <button
                     type="button"
                     aria-label="წინ სვლა"
-                    className="h-10 min-w-[44px] px-2 flex items-center justify-center border border-[#8C8A86]/40 bg-[#05070D] text-[#E8EEF5] hover:border-[#E8EEF5] active:bg-white/15 rounded-sm select-none touch-none cursor-pointer"
+                    className="h-9 min-w-[40px] px-2 flex items-center justify-center border border-[#8C8A86]/40 bg-[#05070D] text-[#E8EEF5] hover:border-[#E8EEF5] select-none touch-none cursor-pointer"
                     {...bindHoldButton('forward')}
                   >
                     <ArrowUp className="w-4 h-4" />
@@ -1890,7 +2142,7 @@ export function IntroMoonScreen({
                   <button
                     type="button"
                     aria-label="უკან სვლა"
-                    className="h-10 min-w-[44px] px-2 flex items-center justify-center border border-[#8C8A86]/40 bg-[#05070D] text-[#E8EEF5] hover:border-[#E8EEF5] active:bg-white/15 rounded-sm select-none touch-none cursor-pointer"
+                    className="h-9 min-w-[40px] px-2 flex items-center justify-center border border-[#8C8A86]/40 bg-[#05070D] text-[#E8EEF5] hover:border-[#E8EEF5] select-none touch-none cursor-pointer"
                     {...bindHoldButton('backward')}
                   >
                     <ArrowDown className="w-4 h-4" />
@@ -1898,7 +2150,7 @@ export function IntroMoonScreen({
                   <button
                     type="button"
                     aria-label="მარჯვნივ მოხვევა"
-                    className="h-10 min-w-[44px] px-2 flex items-center justify-center border border-[#8C8A86]/40 bg-[#05070D] text-[#E8EEF5] hover:border-[#E8EEF5] active:bg-white/15 rounded-sm select-none touch-none cursor-pointer"
+                    className="h-9 min-w-[40px] px-2 flex items-center justify-center border border-[#8C8A86]/40 bg-[#05070D] text-[#E8EEF5] hover:border-[#E8EEF5] select-none touch-none cursor-pointer"
                     {...bindHoldButton('right')}
                   >
                     <ArrowRight className="w-4 h-4" />
@@ -1909,7 +2161,7 @@ export function IntroMoonScreen({
                   <button
                     type="button"
                     onClick={() => setFollowCamera((v) => !v)}
-                    className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs border rounded-sm transition-colors cursor-pointer ${
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs border cursor-pointer ${
                       followCamera
                         ? 'border-[#5FD0C5]/65 text-[#5FD0C5]'
                         : 'border-[#8C8A86]/35 text-[#8C8A86] hover:text-[#E8EEF5]'
@@ -1926,7 +2178,7 @@ export function IntroMoonScreen({
                   <button
                     type="button"
                     onClick={() => placeRoverCenterRef.current?.()}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs border border-[#8C8A86]/35 text-[#E8EEF5] hover:border-[#E8EEF5] rounded-sm transition-colors cursor-pointer"
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs border border-[#8C8A86]/35 text-[#E8EEF5] hover:border-[#E8EEF5] cursor-pointer"
                   >
                     <Crosshair className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
                     <span>ცენტრში დასმა</span>
@@ -1956,7 +2208,7 @@ export function IntroMoonScreen({
                         onSelectSite(site);
                         focusSiteRef.current?.(site);
                       }}
-                      className={`px-2.5 py-1 text-[11px] border rounded-sm transition-colors cursor-pointer disabled:opacity-40 ${
+                      className={`px-2 py-1 text-[11px] border transition-colors cursor-pointer disabled:opacity-40 ${
                         isActive
                           ? 'border-[#F2A541] bg-[#F2A541]/15 text-[#F2A541] font-medium'
                           : 'border-[#8C8A86]/35 text-[#8C8A86] hover:text-[#E8EEF5] hover:border-[#E8EEF5]/60'
@@ -1969,51 +2221,43 @@ export function IntroMoonScreen({
               </div>
             )}
 
-            <div className="flex flex-wrap items-center justify-center gap-2 pt-1 border-t border-[#8C8A86]/20">
-              <button
-                type="button"
-                disabled={landingState !== 'idle'}
-                onClick={() => {
-                  if (introPhase !== 'done') skipIntro();
-                  handleToggleFreeDrive();
-                }}
-                className={`inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs sm:text-sm font-medium border rounded-sm transition-colors cursor-pointer disabled:opacity-45 ${
-                  freeDriveActive
-                    ? 'border-[#5FD0C5] bg-[#5FD0C5]/12 text-[#5FD0C5]'
-                    : 'border-[#8C8A86]/45 text-[#E8EEF5] hover:border-[#E8EEF5]'
-                }`}
-              >
-                <Car className="w-4 h-4 shrink-0" aria-hidden="true" />
-                <span>როვერის ტარება</span>
-              </button>
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-[#8C8A86]/20">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={landingState !== 'idle'}
+                  onClick={() => handleToggleFreeDrive()}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border transition-colors cursor-pointer disabled:opacity-45 ${
+                    freeDriveActive
+                      ? 'border-[#5FD0C5] bg-[#5FD0C5]/12 text-[#5FD0C5]'
+                      : 'border-[#8C8A86]/45 text-[#E8EEF5] hover:border-[#E8EEF5]'
+                  }`}
+                >
+                  <Car className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  <span>{freeDriveActive ? 'დახურვა' : 'როვერის ტარება'}</span>
+                </button>
 
-              <button
-                type="button"
-                disabled={landingState !== 'idle'}
-                onClick={() => {
-                  if (introPhase !== 'done') skipIntro();
-                  triggerLandingRef.current?.();
-                }}
-                className="inline-flex items-center justify-center gap-2 px-5 py-2 bg-[#F2A541] text-[#05070D] text-xs sm:text-sm font-semibold rounded-sm hover:bg-[#F2A541]/90 disabled:opacity-45 transition-colors cursor-pointer"
-              >
-                <span>დაშვება</span>
-                <ArrowDown className="w-4 h-4 shrink-0" aria-hidden="true" />
-              </button>
+                <button
+                  type="button"
+                  disabled={landingState !== 'idle'}
+                  onClick={() => triggerLandingRef.current?.()}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 border border-[#F2A541] text-[#F2A541] hover:bg-[#F2A541] hover:text-[#05070D] text-xs font-semibold transition-colors cursor-pointer"
+                >
+                  <span>დაშვება</span>
+                  <ArrowDown className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                </button>
+              </div>
 
               <button
                 type="button"
                 disabled={landingState !== 'idle'}
                 onClick={onOpenSources}
-                className="inline-flex items-center justify-center px-3 py-2 border border-[#8C8A86]/35 text-xs text-[#8C8A86] hover:text-[#E8EEF5] hover:border-[#E8EEF5] disabled:opacity-45 rounded-sm transition-colors cursor-pointer"
+                className="px-2.5 py-1.5 border border-[#8C8A86]/35 text-xs text-[#8C8A86] hover:text-[#E8EEF5] hover:border-[#E8EEF5] cursor-pointer"
               >
                 წყაროები
               </button>
             </div>
           </div>
-
-          <footer className="pointer-events-auto text-[11px] text-[#8C8A86] text-center px-2 py-0.5 bg-[#020308]/80">
-            მონაცემები: NASA LRO LOLA; ფერადი რუკა: NASA SVS CGI Moon Kit
-          </footer>
         </div>
       )}
     </section>

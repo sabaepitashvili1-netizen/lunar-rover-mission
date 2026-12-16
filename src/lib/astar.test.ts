@@ -128,3 +128,90 @@ test('handles start equal to goal cleanly', () => {
   assert.equal(result.distanceMeters, 0);
   assert.equal(result.totalCost, 0);
 });
+
+test('detours around crater bowl/rim when goal is behind a crater', () => {
+  // 9x9 grid (cellMeters=10) with a smooth concave crater bowl centered at (4,4)
+  // Depression is traversable (< 20 deg) on its outer flank, so straight line cuts straight through
+  // unless avoidCraters steers around the crater bowl/rim.
+  const size = 9;
+  const heights = new Array<number>(size * size).fill(0);
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const d = Math.hypot(x - 4, y - 4);
+      if (d <= 1.5) heights[y * size + x] = -3.0;
+      else if (d <= 2.3) heights[y * size + x] = -1.2;
+    }
+  }
+  const grid: GridInput = { size, cellMeters: 10, heights };
+
+  const route = findSafeRouteAStar(grid, {
+    start: { x: 1, y: 4 },
+    goal: { x: 7, y: 4 },
+    maxSlopeDeg: 25,
+    avoidCraters: true,
+    mode: 'safest',
+  });
+
+  assert.equal(route.found, true);
+  assert.equal(
+    route.path.some((p) => p.x === 4 && p.y === 4),
+    false,
+    'path should detour around crater center (4,4)'
+  );
+  assert.ok((route.craterRimsAvoided ?? 0) >= 1);
+});
+
+test('refuses goal situated on an impassable cliff (> maxSlopeDeg)', () => {
+  const size = 5;
+  const heights = new Array<number>(size * size).fill(0);
+  // Pinnacle cliff at (4, 2) rising 120m above all neighbors (~56 deg on 80m cells)
+  heights[2 * size + 4] = 120;
+  const grid: GridInput = { size, cellMeters: 80, heights };
+
+  const route = findSafeRouteAStar(grid, {
+    start: { x: 0, y: 2 },
+    goal: { x: 4, y: 2 },
+    maxSlopeDeg: 20,
+  });
+
+  assert.equal(route.found, false);
+  assert.equal(route.path.length, 0);
+  assert.ok(route.reason && route.reason.length > 0);
+});
+
+test('supports many sequential blockedCells re-plans until boxed in', () => {
+  const size = 7;
+  const grid: GridInput = {
+    size,
+    cellMeters: 10,
+    heights: new Array(size * size).fill(0),
+  };
+
+  const blocked: Array<{ x: number; y: number }> = [];
+  // Progressively block cells across column x=3 from y=0..5 -> 6 valid re-plans detouring lower each time
+  for (let blockY = 0; blockY < 6; blockY++) {
+    blocked.push({ x: 3, y: blockY });
+    const res = findSafeRouteAStar(grid, {
+      start: { x: 1, y: 3 },
+      goal: { x: 5, y: 3 },
+      maxSlopeDeg: 20,
+      blockedCells: blocked,
+    });
+    assert.equal(res.found, true, `replan #${blockY + 1} should still find open corridor`);
+    assert.equal(
+      res.path.some((p) => p.x === 3 && p.y <= blockY),
+      false
+    );
+  }
+
+  // Blocking y=6 seals the entire column -> honest no-route stop
+  blocked.push({ x: 3, y: 6 });
+  const sealed = findSafeRouteAStar(grid, {
+    start: { x: 1, y: 3 },
+    goal: { x: 5, y: 3 },
+    maxSlopeDeg: 20,
+    blockedCells: blocked,
+  });
+  assert.equal(sealed.found, false);
+});
+

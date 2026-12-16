@@ -132,6 +132,30 @@ export function SourcesScreen({
               </a>
             </div>
           </div>
+
+          <div className="border-l-2 border-[#F2A541] pl-4 space-y-1">
+            <h3 className="font-medium text-[#E8EEF5]">
+              NASA SVS Deep Star Maps 2020 &amp; astronomy-engine (ასტრონომიული ცა)
+            </h3>
+            <p className="text-xs text-[#8C8A86]">
+              პროდუქტი: <span className="font-mono text-[#E8EEF5]">starmap_2020_4k.exr</span>{' '}
+              (<span className="font-mono text-[#E8EEF5]">starmap.jpg</span>, J2000 ეკვატორული კოორდინატები, ცენტრი RA 0h, Hipparcos/Tycho-2 ვარსკვლავები) და{' '}
+              <span className="font-mono text-[#E8EEF5]">astronomy-engine</span> მზის (~0.53°), დედამიწის (~1.9° ფაზითა და მიმართულებით) და მერკური–სატურნის ეფემერიდებისთვის. მთვარესთან მიბმული სისტემა ითვლება{' '}
+              <span className="font-mono text-[#E8EEF5]">Libration(date)</span> (elat, elon) და{' '}
+              <span className="font-mono text-[#E8EEF5]">RotationAxis(Moon)</span> მეშვეობით (~0.03° სიზუსტე JPL DE440 PA/ME სისტემასთან შედარებით).
+            </p>
+            <div className="pt-1 text-xs">
+              <a
+                href="https://svs.gsfc.nasa.gov/4851/"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1 text-[#F2A541] hover:underline"
+              >
+                <span>https://svs.gsfc.nasa.gov/4851/</span>
+                <ExternalLink className="w-3 h-3" aria-hidden="true" />
+              </a>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -205,11 +229,15 @@ export function SourcesScreen({
           <ul className="space-y-2.5 text-sm text-[#E8EEF5]/90 leading-relaxed">
             <li>
               <span className="font-medium text-[#5FD0C5]">რეალურია:</span>{' '}
-              Site01 5 მ DEM (<span className="font-mono">site_heights.png</span>) და დახრილობა (<span className="font-mono">site_slope.png</span>), გლობალური LOLA 16-ბიტი (<span className="font-mono">moon_heights.png</span>), 80 მ <span className="font-mono">terrain.json</span>, ინკლინომეტრი, ფერდობის შეჯახებები და A* ოპტიმალური მარშრუტი.
+              Site01 5 მ DEM (<span className="font-mono">site_heights.png</span>) და დახრილობა (<span className="font-mono">site_slope.png</span>), გლობალური LOLA 16-ბიტი (<span className="font-mono">moon_heights.png</span>), 80 მ <span className="font-mono">terrain.json</span>, ინკლინომეტრი, ფერდობის შეჯახებები, A* ოპტიმალური მარშრუტი, J2000 ვარსკვლავების რუკა და მზის/დედამიწის/პლანეტების გეომეტრიული მიმართულებები და ფაზები.
             </li>
             <li>
               <span className="font-medium text-[#F2A541]">საილუსტრაციო და სტატისტიკურია:</span>{' '}
-              ქვების ველი გენერირდება <strong>სტატისტიკური ზომა-სიხშირის მოდელით</strong> (ხარისხობრივი განაწილება α=2.15, კრატერის კიდეებზე და ციცაბო ფერდობებზე მაღალი სიმჭიდროვით) — <strong>ქვები არ წარმოადგენს რეალურ LRO პოზიციებს</strong>. ასევე საილუსტრაციოა PBR რეგოლითის ფაქტურა, მიკრო-კრატერები, ბორბლის კვალი, მტვერი და ვარსკვლავები («ილუსტრაციული დეტალი» გადამრთველით სრულად ითიშება).
+              ქვების ველი გენერირდება <strong>სტატისტიკური ზომა-სიხშირის მოდელით</strong> (ხარისხობრივი განაწილება α=2.15, კრატერის კიდეებზე და ციცაბო ფერდობებზე მაღალი სიმჭიდროვით) — <strong>ქვები არ წარმოადგენს რეალურ LRO პოზიციებს</strong>. ასევე საილუსტრაციოა PBR რეგოლითის ფაქტურა, მიკრო-კრატერები, ბორბლის კვალი, მტვერი და დედამიწის პროცედურული ზედაპირი («ილუსტრაციული ტექსტურა»).
+            </li>
+            <li>
+              <span className="font-medium text-[#F2A541]">მზის შუქი და ვარსკვლავების ხილვადობა:</span>{' '}
+              <strong>რეალურ კამერას მზის შუქზე ვარსკვლავები არ გამოუჩნდებოდა</strong> მთვარის კაშკაშა ზედაპირის ფონზე მაღალი კონტრასტის გამო — ზედაპირზე ვარსკვლავებისა და ირმის ნახტომის ხილვადობა მხატვრული ექსპოზიციის არჩევანია ასტრონომიული ორიენტაციის საჩვენებლად.
             </li>
             <li>
               <span className="font-medium text-[#E8EEF5]">თავისუფალი ტარება 3D გლობუსზე:</span>{' '}

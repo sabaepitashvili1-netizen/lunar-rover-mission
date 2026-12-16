@@ -1,14 +1,19 @@
-import { HelpCircle, Pause, Volume2, VolumeX } from 'lucide-react';
 import { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import { DebriefScreen } from './components/DebriefScreen.tsx';
 import { ErrorBoundary } from './components/ErrorBoundary.tsx';
+import { HistoryScreen } from './components/HistoryScreen.tsx';
+import { LunarRoverSection } from './components/LunarRoverSection.tsx';
 import { MissionOverlays, type ActiveModal } from './components/MissionOverlays.tsx';
 import { MissionScreen } from './components/MissionScreen.tsx';
 import { SourcesScreen } from './components/SourcesScreen.tsx';
-import { LunarRoverSection } from './components/LunarRoverSection.tsx';
 import type { Point } from './lib/astar.ts';
 import { lunarAudio } from './lib/audio.ts';
 import { LANDING_PRESETS, type LandingSite } from './lib/lunarTerrain3d.ts';
+import {
+  clearMissionReports,
+  loadMissionReports,
+  saveMissionReport,
+} from './lib/missionHistory.ts';
 import {
   hasSeenGuide,
   loadSettings,
@@ -17,14 +22,14 @@ import {
   type AppSettings,
 } from './lib/settings.ts';
 import { validateTerrainJson, type TerrainData } from './lib/terrain.ts';
-import type { RunMetrics, ScreenId } from './types/mission.ts';
+import type { MissionReportRecord, RunMetrics, ScreenId } from './types/mission.ts';
+import { createInitialSkySettings, type SkySettingsState } from './types/sky.ts';
 
 const IntroMoonScreen = lazy(() => import('./components/IntroMoonScreen.tsx'));
 
 const NAV_ITEMS: ReadonlyArray<{ id: ScreenId; label: string }> = [
-  { id: 'intro', label: 'მთვარე' },
   { id: 'mission', label: 'მისია' },
-  { id: 'debrief', label: 'ანგარიში' },
+  { id: 'history', label: 'ისტორია' },
   { id: 'sources', label: 'წყაროები' },
 ];
 
@@ -54,6 +59,19 @@ export default function App() {
   const [goal, setGoal] = useState<Point | null>(null);
   const [manualRun, setManualRun] = useState<RunMetrics | null>(null);
   const [agentRun, setAgentRun] = useState<RunMetrics | null>(null);
+
+  const [pendingTaskRequest, setPendingTaskRequest] = useState<{
+    id: number;
+    text: string;
+  } | null>(null);
+  const [manualModeRequested, setManualModeRequested] = useState(false);
+  const [missionHistory, setMissionHistory] = useState<MissionReportRecord[]>(() =>
+    loadMissionReports()
+  );
+  const [activeReport, setActiveReport] = useState<MissionReportRecord | null>(null);
+  const [skySettings, setSkySettings] = useState<SkySettingsState>(() =>
+    createInitialSkySettings()
+  );
 
   const fetchTerrain = useCallback(async () => {
     setTerrainLoading(true);
@@ -110,9 +128,9 @@ export default function App() {
     };
   }, [fetchTerrain]);
 
-  const navigateTo = useCallback((nextScreen: ScreenId) => {
+  const navigateTo = useCallback((nextScreen: ScreenId, suppressGuide = false) => {
     setScreen(nextScreen);
-    if (nextScreen === 'mission' && !hasSeenGuide()) {
+    if (nextScreen === 'mission' && !suppressGuide && !hasSeenGuide()) {
       setActiveModal('guide');
     }
   }, []);
@@ -170,10 +188,28 @@ export default function App() {
     setAgentRun(null);
   }, []);
 
-  const handleToggleAudio = () => {
+  const handleToggleAudio = useCallback(() => {
     const next = lunarAudio.toggle();
     setAudioEnabled(next);
-  };
+  }, []);
+
+  const handleSaveMissionReport = useCallback((record: MissionReportRecord) => {
+    const updated = saveMissionReport(record);
+    setMissionHistory(updated);
+    setActiveReport(record);
+  }, []);
+
+  const handleClearHistory = useCallback(() => {
+    clearMissionReports();
+    setMissionHistory([]);
+  }, []);
+
+  const handleStartNewMission = useCallback(() => {
+    setPendingTaskRequest(null);
+    setManualModeRequested(false);
+    setActiveReport(null);
+    setScreen('intro');
+  }, []);
 
   const isFullscreenScreen = screen === 'intro' || screen === 'mission';
 
@@ -184,21 +220,23 @@ export default function App() {
       }`}
     >
       <header className="shrink-0 border-b border-[#8C8A86]/25 bg-[#05070D]">
-        <div className="w-full px-3 sm:px-6 min-h-[52px] py-2 sm:py-0 flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
+        <div className="w-full px-3 sm:px-6 h-[52px] flex items-center justify-between gap-4">
           <button
             type="button"
             onClick={() => navigateTo('intro')}
             className="text-sm sm:text-base font-semibold tracking-tight text-[#E8EEF5] hover:text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
-            მთვარის როვერი
+            Lunar Rover Mission
           </button>
 
           <nav
             aria-label="მთავარი ნავიგაცია"
-            className="flex items-center gap-3 sm:gap-6 flex-wrap"
+            className="flex items-center gap-4 sm:gap-6 shrink-0"
           >
             {NAV_ITEMS.map((item) => {
-              const active = screen === item.id;
+              const active =
+                screen === item.id ||
+                (item.id === 'history' && screen === 'debrief' && activeReport !== null);
               return (
                 <button
                   key={item.id}
@@ -215,62 +253,6 @@ export default function App() {
               );
             })}
           </nav>
-
-          <div className="flex items-center gap-1.5 shrink-0">
-            <button
-              type="button"
-              onClick={() =>
-                setActiveModal((cur) => (cur === 'shortcuts' ? 'none' : 'shortcuts'))
-              }
-              aria-label="კლავიატურის მალსახმობები"
-              title="კლავიატურის მალსახმობები (?)"
-              className={`inline-flex items-center justify-center w-7 h-7 text-xs border rounded-sm transition-colors shrink-0 cursor-pointer ${
-                activeModal === 'shortcuts'
-                  ? 'border-[#F2A541] text-[#F2A541]'
-                  : 'border-[#8C8A86]/35 text-[#8C8A86] hover:text-[#E8EEF5] hover:border-[#E8EEF5]/60'
-              }`}
-            >
-              <HelpCircle className="w-3.5 h-3.5" aria-hidden="true" />
-            </button>
-
-            <button
-              type="button"
-              onClick={() =>
-                setActiveModal((cur) => (cur === 'pause' ? 'none' : 'pause'))
-              }
-              aria-label="პაუზა და პარამეტრები"
-              title="პაუზა (Esc)"
-              className={`inline-flex items-center gap-1 px-2 py-1.5 text-xs font-medium border rounded-sm transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                activeModal === 'pause' || activeModal === 'settings'
-                  ? 'border-[#F2A541] text-[#F2A541]'
-                  : 'border-[#8C8A86]/35 text-[#8C8A86] hover:text-[#E8EEF5] hover:border-[#E8EEF5]/60'
-              }`}
-            >
-              <Pause className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-              <span className="hidden sm:inline">პაუზა</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={handleToggleAudio}
-              aria-pressed={audioEnabled}
-              aria-label={audioEnabled ? 'ფონური ხმის გამორთვა' : 'ფონური ხმის ჩართვა'}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium border rounded-sm transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                audioEnabled
-                  ? 'border-[#5FD0C5]/60 text-[#5FD0C5]'
-                  : 'border-[#8C8A86]/35 text-[#8C8A86] hover:text-[#E8EEF5] hover:border-[#E8EEF5]/60'
-              }`}
-            >
-              {audioEnabled ? (
-                <Volume2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-              ) : (
-                <VolumeX className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-              )}
-              <span className="hidden sm:inline">
-                {audioEnabled ? 'ხმა ჩართ.' : 'ხმა'}
-              </span>
-            </button>
-          </div>
         </div>
       </header>
 
@@ -289,6 +271,8 @@ export default function App() {
               <IntroMoonScreen
                 terrain={terrain}
                 settings={settings}
+                skySettings={skySettings}
+                onChangeSkySettings={setSkySettings}
                 paused={activeModal !== 'none'}
                 selectedSite={landingSite}
                 onSelectSite={setLandingSite}
@@ -298,6 +282,27 @@ export default function App() {
                   setLandingSite(site);
                   setManualRun(null);
                   setAgentRun(null);
+                  setActiveReport(null);
+                  setPendingTaskRequest(null);
+                  setManualModeRequested(false);
+                  navigateTo('mission');
+                }}
+                onStartTaskPlan={(taskText, site) => {
+                  setLandingSite(site);
+                  setManualRun(null);
+                  setAgentRun(null);
+                  setActiveReport(null);
+                  setManualModeRequested(false);
+                  setPendingTaskRequest({ id: Date.now(), text: taskText });
+                  navigateTo('mission', true);
+                }}
+                onStartManualDrive={(site) => {
+                  setLandingSite(site);
+                  setManualRun(null);
+                  setAgentRun(null);
+                  setActiveReport(null);
+                  setPendingTaskRequest(null);
+                  setManualModeRequested(true);
                   navigateTo('mission');
                 }}
                 onOpenSources={() => navigateTo('sources')}
@@ -314,8 +319,17 @@ export default function App() {
               landingSite={landingSite}
               onSelectLandingSite={setLandingSite}
               settings={settings}
+              skySettings={skySettings}
+              onChangeSkySettings={setSkySettings}
               paused={activeModal !== 'none'}
               restartNonce={restartNonce}
+              initialTaskRequest={pendingTaskRequest}
+              initialManualMode={manualModeRequested}
+              onClearInitialTask={() => {
+                setPendingTaskRequest(null);
+                setManualModeRequested(false);
+              }}
+              onSaveMissionReport={handleSaveMissionReport}
               onRetryLoadTerrain={() => void fetchTerrain()}
               onLoadLocalTerrain={handleLoadLocalTerrain}
               maxSlopeDeg={maxSlopeDeg}
@@ -333,27 +347,42 @@ export default function App() {
             />
           )}
 
+          {screen === 'history' && (
+            <HistoryScreen
+              reports={missionHistory}
+              units={settings.units}
+              onSelectReport={(report) => {
+                setActiveReport(report);
+                navigateTo('debrief');
+              }}
+              onClearHistory={handleClearHistory}
+              onStartNewMission={handleStartNewMission}
+            />
+          )}
+
           {screen === 'debrief' && (
             <DebriefScreen
               manualRun={manualRun}
               agentRun={agentRun}
+              activeReport={activeReport}
               maxSlopeDeg={maxSlopeDeg}
               units={settings.units}
               onBackToMission={() => navigateTo('mission')}
+              onStartNewMission={handleStartNewMission}
               onOpenSources={() => navigateTo('sources')}
             />
           )}
 
- {screen === 'sources' && (
-          <div className="space-y-8">
-            <LunarRoverSection />
-            <SourcesScreen
-              terrain={terrain}
-              units={settings.units}
-              onBackToMission={() => navigateTo('mission')}
-            />
-          </div>
-        )}
+          {screen === 'sources' && (
+            <div className="space-y-8">
+              <LunarRoverSection />
+              <SourcesScreen
+                terrain={terrain}
+                units={settings.units}
+                onBackToMission={() => navigateTo('mission')}
+              />
+            </div>
+          )}
         </ErrorBoundary>
       </main>
 
@@ -364,6 +393,8 @@ export default function App() {
         onChangeSettings={handleUpdateSettings}
         canRestartMission={screen === 'mission'}
         onRestartMission={() => setRestartNonce((n) => n + 1)}
+        audioEnabled={audioEnabled}
+        onToggleAudio={handleToggleAudio}
         onOpenSources={() => navigateTo('sources')}
         onDismissGuide={handleDismissGuide}
       />

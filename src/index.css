@@ -119,3 +119,23 @@ input[type="range"].lunar-slider::-moz-range-thumb {
     scroll-behavior: auto !important;
   }
 }
+
+@media print {
+  html,
+  body {
+    background: #ffffff !important;
+    color: #0b0e14 !important;
+    min-height: auto !important;
+  }
+
+  header,
+  .no-print {
+    display: none !important;
+  }
+
+  * {
+    box-shadow: none !important;
+    text-shadow: none !important;
+  }
+}
+

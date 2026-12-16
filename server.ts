@@ -5,8 +5,13 @@ import { fileURLToPath } from 'node:url';
 import {
   computeStraightLineBaseline,
   findSafeRouteAStar,
+  type PlanningMode,
   type Point,
 } from './src/lib/astar.ts';
+import {
+  getAgentHealthStatus,
+  runAutonomousAgent,
+} from './src/lib/agentService.ts';
 import { validateTerrainJson, type TerrainData } from './src/lib/terrain.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -89,6 +94,10 @@ export function createApp() {
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true });
+  });
+
+  app.get('/api/agent/health', (_req, res) => {
+    res.json(getAgentHealthStatus());
   });
 
   app.get('/api/terrain', async (_req, res) => {
@@ -178,6 +187,18 @@ export function createApp() {
     const start: Point = { x: payload.start.x, y: payload.start.y };
     const goal: Point = { x: payload.goal.x, y: payload.goal.y };
     const includeExplored = payload.includeExplored === true;
+    const avoidCraters = payload.avoidCraters !== false;
+    const rockMarginM =
+      typeof payload.rockMarginM === 'number' && Number.isFinite(payload.rockMarginM)
+        ? Math.max(0.5, Math.min(6, payload.rockMarginM))
+        : 1.5;
+    const mode: PlanningMode =
+      payload.mode === 'safest' || payload.mode === 'fastest' || payload.mode === 'balanced'
+        ? payload.mode
+        : 'balanced';
+    const blockedCells = Array.isArray(payload.blockedCells)
+      ? payload.blockedCells.filter((pt): pt is Point => isValidPoint(pt, terrain.size))
+      : undefined;
 
     const grid = {
       size: terrain.size,
@@ -189,6 +210,10 @@ export function createApp() {
       start,
       goal,
       maxSlopeDeg: maxSlopeRaw,
+      avoidCraters,
+      rockMarginM,
+      mode,
+      blockedCells,
     });
 
     const baseline = computeStraightLineBaseline(grid, start, goal, maxSlopeRaw);
@@ -212,6 +237,9 @@ export function createApp() {
       distanceMeters: routeResult.distanceMeters,
       distanceKm: routeResult.distanceKm,
       steepestSlopeDeg: routeResult.steepestSlopeDeg,
+      uphillMeters: routeResult.uphillMeters ?? 0,
+      riskScore: routeResult.riskScore ?? 0,
+      craterRimsAvoided: routeResult.craterRimsAvoided ?? 0,
       totalCost: routeResult.totalCost,
       stepSlopesDeg: routeResult.stepSlopesDeg,
       straightLineBaseline: {
@@ -221,6 +249,38 @@ export function createApp() {
         distanceKm: baseline.distanceKm,
         steepestSlopeDeg: baseline.steepestSlopeDeg,
       },
+    });
+  });
+
+  app.post('/api/agent', async (req, res) => {
+    const clientIp =
+      (req.headers['x-forwarded-for'] as string | undefined)?.split(',')[0]?.trim() ||
+      req.ip ||
+      'unknown';
+
+    let fallbackTerrain: TerrainData | null = null;
+    const bodyObj = req.body as Record<string, unknown> | undefined;
+    const rs = bodyObj?.roverState as Record<string, unknown> | undefined;
+    if (!rs?.terrain) {
+      const disk = await loadDiskTerrain();
+      if (disk.ok) fallbackTerrain = disk.data;
+    }
+
+    const result = await runAutonomousAgent(req.body, {
+      ip: clientIp,
+      fallbackTerrain,
+    });
+
+    res.status(result.status).json({
+      ok: result.ok,
+      errorCode: result.errorCode,
+      error: result.error,
+      model: result.model,
+      reply: result.reply,
+      trace: result.trace,
+      actions: result.actions,
+      plan: result.plan,
+      report: result.report,
     });
   });
 

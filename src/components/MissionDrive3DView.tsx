@@ -1,7 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
-import type { Point } from '../lib/astar.ts';
+import {
+  findSafeRouteAStar,
+  type PlanningMode,
+  type Point,
+} from '../lib/astar.ts';
 import { lunarAudio } from '../lib/audio.ts';
 import {
   computeRoverPitchRollDeg,
@@ -28,14 +32,24 @@ import {
 } from '../lib/roverModel3d.ts';
 import {
   computeReactiveAgentStep,
+  computeRoverPerception,
   patchCellToWorldMeters,
   scanForwardSensor,
   SENSOR_HALF_FOV_RAD,
   SENSOR_RANGE_M,
   type ForwardSensorScan,
+  type RoverPerception,
 } from '../lib/roverSensing.ts';
 import type { GraphicsQuality } from '../lib/settings.ts';
+import { type SkyEphemeris } from '../lib/astronomySky.ts';
+import {
+  createSpaceSkyEnvironment,
+  type SpaceSkyEnvironment,
+} from '../lib/skyEnvironment3d.ts';
 import type { TerrainData } from '../lib/terrain.ts';
+import type { RunEventKind } from '../types/mission.ts';
+import type { SkySettingsState } from '../types/sky.ts';
+import { SkyAnnotationsLayer, type SkyOverlayPoolHandle } from './SkyControlPanel.tsx';
 import type { JoystickAxis } from './TouchJoystick.tsx';
 
 export type CameraMode = 'chase' | 'cockpit' | 'overhead';
@@ -60,10 +74,14 @@ export interface LiveTelemetry3D {
 export interface AgentProgressReport {
   active: boolean;
   completed: boolean;
+  progressPct: number;
   globalDistanceKm: number;
   actualDistanceKm: number;
   localDetours: number;
   localDetourMeters: number;
+  replans: number;
+  rocksAvoided: number;
+  craterRimsAvoided: number;
   collisions: number;
   detourActive: boolean;
 }
@@ -77,11 +95,16 @@ interface MissionDrive3DViewProps {
   showSlopeOverlay: boolean;
   illustrativeDetailEnabled: boolean;
   rockAbundance: number;
+  avoidCraters?: boolean;
+  rockMarginM?: number;
+  planningMode?: PlanningMode;
   autoAgentActive: boolean;
   cautionDeg: number;
   forbiddenDeg: number;
   sunAngleDeg: number;
   earthshineEnabled: boolean;
+  skySettings: SkySettingsState;
+  ephemeris: SkyEphemeris;
   quality: GraphicsQuality;
   sensitivity: number;
   paused: boolean;
@@ -89,8 +112,18 @@ interface MissionDrive3DViewProps {
   restartSignal: number;
   collisionFlashAt: number;
   touchJoystickRef: { current: JoystickAxis };
+  onStarmapError?: (msg: string) => void;
   onTelemetry: (t: LiveTelemetry3D) => void;
   onSensorUpdate: (scan: ForwardSensorScan) => void;
+  onPerceptionUpdate?: (perception: RoverPerception) => void;
+  onPickGoalCell?: (pt: Point) => void;
+  onAgentReplanned?: (
+    newPath: Point[],
+    replanCount: number,
+    reason: string
+  ) => void;
+  onAgentEvent?: (kind: RunEventKind, messageKa: string) => void;
+  onAgentSafetyStop?: (reason: string) => void;
   onAgentStateChange: (report: AgentProgressReport) => void;
   onCollision: (
     slopeDeg: number,
@@ -206,11 +239,16 @@ export function MissionDrive3DView({
   showSlopeOverlay,
   illustrativeDetailEnabled,
   rockAbundance,
+  avoidCraters = true,
+  rockMarginM = 1.5,
+  planningMode = 'balanced',
   autoAgentActive,
   cautionDeg,
   forbiddenDeg,
   sunAngleDeg,
   earthshineEnabled,
+  skySettings,
+  ephemeris,
   quality,
   sensitivity,
   paused,
@@ -218,14 +256,21 @@ export function MissionDrive3DView({
   restartSignal,
   collisionFlashAt,
   touchJoystickRef,
+  onStarmapError,
   onTelemetry,
   onSensorUpdate,
+  onPerceptionUpdate,
+  onPickGoalCell,
+  onAgentReplanned,
+  onAgentEvent,
+  onAgentSafetyStop,
   onAgentStateChange,
   onCollision,
   onTrailSample,
   onGoalReached,
 }: MissionDrive3DViewProps) {
   const mountRef = useRef<HTMLDivElement | null>(null);
+  const skyOverlayPoolRef = useRef<SkyOverlayPoolHandle | null>(null);
 
   const propsRef = useRef({
     surfaceContext,
@@ -236,11 +281,16 @@ export function MissionDrive3DView({
     showSlopeOverlay,
     illustrativeDetailEnabled,
     rockAbundance,
+    avoidCraters,
+    rockMarginM,
+    planningMode,
     autoAgentActive,
     cautionDeg,
     forbiddenDeg,
     sunAngleDeg,
     earthshineEnabled,
+    skySettings,
+    ephemeris,
     quality,
     sensitivity,
     paused,
@@ -254,27 +304,44 @@ export function MissionDrive3DView({
     showSlopeOverlay,
     illustrativeDetailEnabled,
     rockAbundance,
+    avoidCraters,
+    rockMarginM,
+    planningMode,
     autoAgentActive,
     cautionDeg,
     forbiddenDeg,
     sunAngleDeg,
     earthshineEnabled,
+    skySettings,
+    ephemeris,
     quality,
     sensitivity,
     paused,
   };
 
   const callbacksRef = useRef({
+    onStarmapError,
     onTelemetry,
     onSensorUpdate,
+    onPerceptionUpdate,
+    onPickGoalCell,
+    onAgentReplanned,
+    onAgentEvent,
+    onAgentSafetyStop,
     onAgentStateChange,
     onCollision,
     onTrailSample,
     onGoalReached,
   });
   callbacksRef.current = {
+    onStarmapError,
     onTelemetry,
     onSensorUpdate,
+    onPerceptionUpdate,
+    onPickGoalCell,
+    onAgentReplanned,
+    onAgentEvent,
+    onAgentSafetyStop,
     onAgentStateChange,
     onCollision,
     onTrailSample,
@@ -378,9 +445,9 @@ export function MissionDrive3DView({
 
     const w = mount.clientWidth || window.innerWidth;
     const h = mount.clientHeight || window.innerHeight;
-    const camera = new THREE.PerspectiveCamera(54, w / h, 0.15, 4200);
+    const camera = new THREE.PerspectiveCamera(54, w / h, 0.15, 7000);
 
-    // Single strong directional sun (long hard shadows at low angle) + subtle Earthshine
+    // Single strong directional sun (long hard shadows at low angle) + Earthshine
     const sunLight = new THREE.DirectionalLight(0xfff6e8, 3.7);
     sunLight.castShadow = true;
     sunLight.shadow.mapSize.set(isSoftwareGl ? 1024 : 2048, isSoftwareGl ? 1024 : 2048);
@@ -396,40 +463,22 @@ export function MissionDrive3DView({
     scene.add(sunLight);
     scene.add(sunLight.target);
 
-    const ambientLight = new THREE.AmbientLight(0xb8c8de, 0.04);
+    const ambientLight = new THREE.AmbientLight(0xb8c8de, 0.045);
     scene.add(ambientLight);
 
-    const earthshineLight = new THREE.DirectionalLight(0x6494e6, 0.35);
+    const earthshineLight = new THREE.DirectionalLight(0x6494e6, 0.38);
     earthshineLight.position.set(-140, 220, -180);
-    earthshineLight.visible =
-      propsRef.current.earthshineEnabled && propsRef.current.illustrativeDetailEnabled;
+    earthshineLight.visible = propsRef.current.earthshineEnabled;
     scene.add(earthshineLight);
     scene.add(earthshineLight.target);
 
-    // Starfield (hidden when illustrativeDetailEnabled is off)
-    const starCount = 2400;
-    const starPositions = new Float32Array(starCount * 3);
-    for (let i = 0; i < starCount; i++) {
-      const theta = Math.random() * Math.PI * 2;
-      const phi = Math.acos(Math.random());
-      const r = 1800 + Math.random() * 900;
-      starPositions[i * 3] = r * Math.sin(phi) * Math.cos(theta);
-      starPositions[i * 3 + 1] = r * Math.cos(phi) - 120;
-      starPositions[i * 3 + 2] = r * Math.sin(phi) * Math.sin(theta);
-    }
-    const starGeo = new THREE.BufferGeometry();
-    starGeo.setAttribute('position', new THREE.BufferAttribute(starPositions, 3));
-    const starMat = new THREE.PointsMaterial({
-      color: 0xeaf2ff,
-      size: 3.4,
-      sizeAttenuation: true,
-      transparent: true,
-      opacity: 0.78,
-      fog: false,
+    // Physically-based NASA SVS 2020 Starmap + Sun Disc + Phased Earth + Planets
+    const skyEnv: SpaceSkyEnvironment = createSpaceSkyEnvironment(scene, renderer, {
+      mode: 'local',
+      skyDistance: 2800,
+      onStarmapError: (msg) => callbacksRef.current.onStarmapError?.(msg),
     });
-    const stars = new THREE.Points(starGeo, starMat);
-    stars.visible = propsRef.current.illustrativeDetailEnabled;
-    scene.add(stars);
+    const _sunDirLocal = new THREE.Vector3();
 
     // Multi-scale PBR regolith textures + tire tread map
     const maxAniso = renderer.capabilities.getMaxAnisotropy();
@@ -909,15 +958,38 @@ export function MissionDrive3DView({
     let bumpPitchRad = 0;
     let bumpRollRad = 0;
 
-    // Autonomous agent runtime metrics
+    // Autonomous agent runtime metrics (10 Hz sense-plan-act loop)
     let agentWaypointIdx = 0;
     let agentDetours = 0;
     let agentDetourMeters = 0;
     let agentActualMeters = 0;
     let agentCollisions = 0;
+    let agentReplans = 0;
+    let agentRocksAvoided = 0;
+    let agentCraterRimsAvoided = 0;
     let agentDetourActive = false;
     let agentGlobalDistKm = 0;
     let lastAgentPushMs = 0;
+    let controlAccumSec = 0.1; // run immediately on first tick
+    let lastControlThrottle = 0;
+    let lastControlSteer = 0;
+    let stuckTimerSec = 0;
+    let localBlockedCells: Point[] = [];
+    let latestPerception: RoverPerception | null = null;
+    let lastAnnouncementMs = 0;
+    const emitEvent = (kind: RunEventKind, msg: string, minGapMs = 1400) => {
+      const now = performance.now();
+      if (kind !== 'start' && kind !== 'done' && kind !== 'fail' && kind !== 'replan' && now - lastAnnouncementMs < minGapMs) {
+        return;
+      }
+      lastAnnouncementMs = now;
+      callbacksRef.current.onAgentEvent?.(kind, msg);
+    };
+    const computeProgressPct = (pathLen: number, wpIdx: number, completed: boolean) => {
+      if (completed) return 100;
+      if (pathLen <= 1) return 0;
+      return Math.min(99, Math.max(0, Math.round((wpIdx / (pathLen - 1)) * 100)));
+    };
 
     let dropElapsed = reducedMotion ? 1.4 : 0;
     const dropDuration = 1.4;
@@ -981,11 +1053,20 @@ export function MissionDrive3DView({
       agentDetourMeters = 0;
       agentActualMeters = 0;
       agentCollisions = 0;
+      agentReplans = 0;
+      agentRocksAvoided = 0;
+      agentCraterRimsAvoided = 0;
       agentDetourActive = false;
+      controlAccumSec = 0.1;
+      lastControlThrottle = 0;
+      lastControlSteer = 0;
+      stuckTimerSec = 0;
+      localBlockedCells = [];
       agentGlobalDistKm = computePathDistanceKm(
         propsRef.current.patchGrid,
         propsRef.current.agentPath
       );
+      emitEvent('start', 'მარშრუტის შესრულება დაიწყო', 0);
     };
 
     refreshTerrainAroundRover(true);
@@ -1068,17 +1149,34 @@ export function MissionDrive3DView({
       keys.right = false;
     };
 
-    let dragPtr: { id: number; x: number; y: number } | null = null;
+    let dragPtr: {
+      id: number;
+      x: number;
+      y: number;
+      startX: number;
+      startY: number;
+      moved: number;
+    } | null = null;
     const domEl = renderer.domElement;
+    const raycaster = new THREE.Raycaster();
+    const clickNdc = new THREE.Vector2();
 
     const onPtrDown = (e: PointerEvent) => {
       if (e.button !== 0) return;
-      dragPtr = { id: e.pointerId, x: e.clientX, y: e.clientY };
+      dragPtr = {
+        id: e.pointerId,
+        x: e.clientX,
+        y: e.clientY,
+        startX: e.clientX,
+        startY: e.clientY,
+        moved: 0,
+      };
     };
     const onPtrMove = (e: PointerEvent) => {
       if (!dragPtr || dragPtr.id !== e.pointerId) return;
       const dx = e.clientX - dragPtr.x;
       const dy = e.clientY - dragPtr.y;
+      dragPtr.moved += Math.hypot(dx, dy);
       dragPtr.x = e.clientX;
       dragPtr.y = e.clientY;
       orbitYawOffset -= dx * 0.0055 * propsRef.current.sensitivity;
@@ -1088,7 +1186,37 @@ export function MissionDrive3DView({
       );
     };
     const onPtrUp = (e: PointerEvent) => {
-      if (dragPtr && dragPtr.id === e.pointerId) dragPtr = null;
+      if (!dragPtr || dragPtr.id !== e.pointerId) return;
+      const wasClick = dragPtr.moved <= 6;
+      dragPtr = null;
+      if (!wasClick || !callbacksRef.current.onPickGoalCell) return;
+
+      const rect = domEl.getBoundingClientRect();
+      clickNdc.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+      clickNdc.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+      raycaster.setFromCamera(clickNdc, camera);
+
+      const terrainTargets: THREE.Object3D[] = [
+        ...chunks.map((c) => c.mesh),
+        skirtMesh,
+      ];
+      const hits = raycaster.intersectObjects(terrainTargets, false);
+      if (hits.length > 0) {
+        const pt = hits[0].point;
+        const eastM = pt.x;
+        const northM = -pt.z;
+        const pg = propsRef.current.patchGrid;
+        const half = (pg.size - 1) / 2;
+        const gx = Math.max(
+          0,
+          Math.min(pg.size - 1, Math.round(half + eastM / pg.cellMeters))
+        );
+        const gy = Math.max(
+          0,
+          Math.min(pg.size - 1, Math.round(half - northM / pg.cellMeters))
+        );
+        callbacksRef.current.onPickGoalCell({ x: gx, y: gy });
+      }
     };
 
     window.addEventListener('keydown', onKeyDown);
@@ -1132,7 +1260,15 @@ export function MissionDrive3DView({
       agentDetourMeters = 0;
       agentActualMeters = 0;
       agentCollisions = 0;
+      agentReplans = 0;
+      agentRocksAvoided = 0;
+      agentCraterRimsAvoided = 0;
       agentDetourActive = false;
+      controlAccumSec = 0.1;
+      lastControlThrottle = 0;
+      lastControlSteer = 0;
+      stuckTimerSec = 0;
+      localBlockedCells = [];
       dropElapsed = reducedMotion ? 1.4 : 0;
       orbitYawOffset = 0;
       orbitPitchOffset = 0.24;
@@ -1196,25 +1332,60 @@ export function MissionDrive3DView({
         );
       }
 
-      // Sync illustrative toggles cleanly
+      // Sync illustrative toggles cleanly (stars remain visible on surface by artistic exposure choice)
       const illu = p.illustrativeDetailEnabled;
       shaderUniforms.uSlopeOverlay.value = p.showSlopeOverlay ? 1.0 : 0.0;
       shaderUniforms.uCautionDeg.value = p.cautionDeg;
       shaderUniforms.uForbiddenDeg.value = p.forbiddenDeg;
       shaderUniforms.uIllustrativeDetail.value = illu ? 1.0 : 0.0;
       terrainMat.normalScale.copy(illu ? _normalTexScale : _zeroNormalScale);
-      earthshineLight.visible = p.earthshineEnabled && illu;
-      stars.visible = illu;
+      earthshineLight.visible = p.earthshineEnabled && p.skySettings.showEarth;
       dustPoints.visible = illu;
       tracksMesh.visible = illu;
 
-      const sunRad = (Math.max(2, Math.min(80, p.sunAngleDeg)) * Math.PI) / 180;
       const sunDist = 220;
-      const sx = Math.cos(sunRad) * Math.cos(0.45) * sunDist;
-      const sy = Math.sin(sunRad) * sunDist;
-      const sz = Math.cos(sunRad) * Math.sin(0.45) * sunDist;
+      let sx = 0;
+      let sy = 0;
+      let sz = 0;
+      if (p.skySettings.autoSunFromTime) {
+        const sLocal = p.ephemeris.sun.dirLocal;
+        _sunDirLocal.set(sLocal.x, sLocal.y, sLocal.z).normalize();
+        const altDeg = p.ephemeris.sun.altitudeDeg;
+        const dayFactor = altDeg <= -1.2 ? 0.0 : altDeg >= 1.5 ? 1.0 : (altDeg + 1.2) / 2.7;
+        sunLight.intensity = 3.7 * dayFactor;
+        sunLight.castShadow = p.quality !== 'low' && altDeg > -0.8;
+        ambientLight.intensity = altDeg < 0 ? 0.085 : 0.04;
+        // Clamp light Y above ground when Sun is below horizon to avoid underside artifacts
+        const clampedY = Math.max(0.06, _sunDirLocal.y);
+        const horizLen = Math.hypot(_sunDirLocal.x, _sunDirLocal.z) || 1;
+        const horizScale = Math.sqrt(Math.max(0, 1 - clampedY * clampedY)) / horizLen;
+        sx = _sunDirLocal.x * horizScale * sunDist;
+        sy = clampedY * sunDist;
+        sz = _sunDirLocal.z * horizScale * sunDist;
+      } else {
+        const sunRad = (Math.max(2, Math.min(80, p.sunAngleDeg)) * Math.PI) / 180;
+        const azRad = (p.ephemeris.sun.azimuthDeg * Math.PI) / 180;
+        const dx = Math.cos(sunRad) * Math.sin(azRad);
+        const dy = Math.sin(sunRad);
+        const dz = -Math.cos(sunRad) * Math.cos(azRad);
+        _sunDirLocal.set(dx, dy, dz).normalize();
+        sunLight.intensity = 3.7;
+        sunLight.castShadow = p.quality !== 'low';
+        ambientLight.intensity = 0.04;
+        sx = _sunDirLocal.x * sunDist;
+        sy = _sunDirLocal.y * sunDist;
+        sz = _sunDirLocal.z * sunDist;
+      }
+      const eLocal = p.ephemeris.earth.dirLocal;
+      earthshineLight.intensity = 0.14 + 0.58 * p.ephemeris.earth.phaseFraction;
 
-      // Forward 15 m hazard sensor scan
+      // Forward 15 m hazard sensor scan + Real-data perception at 10 Hz (0.1s)
+      controlAccumSec += dt > 0 ? dt : 0.1;
+      const run10HzStep = controlAccumSec >= 0.1;
+      if (run10HzStep) {
+        controlAccumSec %= 0.1;
+      }
+
       const sensorScan = scanForwardSensor(
         effCtx,
         pose,
@@ -1222,8 +1393,17 @@ export function MissionDrive3DView({
         p.cautionDeg,
         p.forbiddenDeg
       );
+      if (run10HzStep || !latestPerception) {
+        latestPerception = computeRoverPerception(
+          effCtx,
+          pose,
+          activeRocks,
+          p.cautionDeg,
+          p.forbiddenDeg
+        );
+      }
 
-      // Update sensor cone color & 3D hazard pins
+      // Update sensor cone color & 3D hazard pins (amber = rock, violet/orange = crater_edge, red = steep/critical)
       sensorConeMat.color.setHex(
         sensorScan.hasBlockingHazard
           ? 0xe5533d
@@ -1243,7 +1423,15 @@ export function MissionDrive3DView({
         _pinDummy.scale.set(s, 1, s);
         _pinDummy.updateMatrix();
         sensorPinInstances.setMatrixAt(i, _pinDummy.matrix);
-        _pinColor.setHex(det.severity === 'critical' ? 0xe5533d : 0xf2a541);
+        const pinHex =
+          det.kind === 'crater_edge'
+            ? det.severity === 'critical'
+              ? 0xd946ef
+              : 0xa855f7
+            : det.severity === 'critical'
+              ? 0xe5533d
+              : 0xf2a541;
+        _pinColor.setHex(pinHex);
         sensorPinInstances.setColorAt(i, _pinColor);
       }
       sensorPinInstances.count = pinCount;
@@ -1253,7 +1441,7 @@ export function MissionDrive3DView({
         sensorPinInstances.instanceColor.needsUpdate = true;
       }
 
-      // Combine manual controls OR reactive autonomous agent
+      // Combine manual controls OR 10 Hz reactive autonomous agent
       const joy = touchJoystickRef.current;
       const kThrottle = (keys.forward ? 1 : 0) - (keys.backward ? 1 : 0);
       const kSteer = (keys.left ? 1 : 0) - (keys.right ? 1 : 0);
@@ -1270,41 +1458,203 @@ export function MissionDrive3DView({
           callbacksRef.current.onAgentStateChange({
             active: false,
             completed: false,
+            progressPct: computeProgressPct(p.agentPath.length, agentWaypointIdx, false),
             globalDistanceKm: agentGlobalDistKm,
             actualDistanceKm: agentActualMeters / 1000,
             localDetours: agentDetours,
             localDetourMeters: agentDetourMeters,
+            replans: agentReplans,
+            rocksAvoided: agentRocksAvoided,
+            craterRimsAvoided: agentCraterRimsAvoided,
             collisions: agentCollisions,
             detourActive: false,
           });
         } else {
-          const agentOut = computeReactiveAgentStep(
-            pose,
-            p.patchGrid,
-            p.agentPath,
-            p.goalCell,
-            agentWaypointIdx,
-            sensorScan,
-            agentDetourActive
-          );
-          agentWaypointIdx = agentOut.waypointIdx;
-          if (agentOut.enteredDetour) agentDetours++;
-          agentDetourActive = agentOut.detourActive;
-          throttle = agentOut.throttle;
-          steer = agentOut.steer;
+          if (run10HzStep) {
+            const agentOut = computeReactiveAgentStep(
+              pose,
+              p.patchGrid,
+              p.agentPath,
+              p.goalCell,
+              agentWaypointIdx,
+              sensorScan,
+              agentDetourActive,
+              {
+                rockMarginM: p.rockMarginM,
+                cautionDeg: p.cautionDeg,
+                forbiddenDeg: p.forbiddenDeg,
+                ctx: effCtx,
+                slopeAheadDeg: latestPerception?.slopeAheadDeg,
+              }
+            );
+            agentWaypointIdx = agentOut.waypointIdx;
+            if (agentOut.enteredDetour) {
+              agentDetours++;
+              if (agentOut.avoidedCraterEdge) {
+                agentCraterRimsAvoided++;
+                emitEvent('crater', 'ვუვლი კრატერის კიდეს');
+              } else if (agentOut.avoidedRock) {
+                agentRocksAvoided++;
+                emitEvent('rock', 'ვუვლი სტატისტიკურ ქვას ლოკალურად');
+              }
+            } else if (
+              agentOut.throttle < 0.72 &&
+              (latestPerception?.slopeAheadDeg ?? 0) >= p.cautionDeg
+            ) {
+              emitEvent(
+                'slope',
+                `ვანელებ ფერდობზე (${(latestPerception?.slopeAheadDeg ?? 0).toFixed(1)}°)`,
+                3200
+              );
+            }
+            agentDetourActive = agentOut.detourActive;
+            lastControlThrottle = agentOut.throttle;
+            lastControlSteer = agentOut.steer;
 
-          if (agentOut.reachedGoal) {
-            callbacksRef.current.onAgentStateChange({
-              active: false,
-              completed: true,
-              globalDistanceKm: agentGlobalDistKm,
-              actualDistanceKm: agentActualMeters / 1000,
-              localDetours: agentDetours,
-              localDetourMeters: agentDetourMeters,
-              collisions: agentCollisions,
-              detourActive: false,
-            });
+            if (Math.abs(lastControlThrottle) > 0.25 && Math.abs(pose.speedMps) < 0.25) {
+              stuckTimerSec += 0.1;
+            } else {
+              stuckTimerSec = 0;
+            }
+
+            if (agentOut.reachedGoal) {
+              lastControlThrottle = 0;
+              lastControlSteer = 0;
+              emitEvent('done', 'მიზანი მიღწეულია — მისია დასრულდა', 0);
+              callbacksRef.current.onAgentStateChange({
+                active: false,
+                completed: true,
+                progressPct: 100,
+                globalDistanceKm: agentGlobalDistKm,
+                actualDistanceKm: agentActualMeters / 1000,
+                localDetours: agentDetours,
+                localDetourMeters: agentDetourMeters,
+                replans: agentReplans,
+                rocksAvoided: agentRocksAvoided,
+                craterRimsAvoided: agentCraterRimsAvoided,
+                collisions: agentCollisions,
+                detourActive: false,
+              });
+            } else if (agentOut.needsReplan || stuckTimerSec >= 1.8) {
+              stuckTimerSec = 0;
+              const halfG = (p.patchGrid.size - 1) / 2;
+              const roverCellNow = {
+                x: Math.max(
+                  0,
+                  Math.min(p.patchGrid.size - 1, Math.round(halfG + pose.eastM / p.patchGrid.cellMeters))
+                ),
+                y: Math.max(
+                  0,
+                  Math.min(p.patchGrid.size - 1, Math.round(halfG - pose.northM / p.patchGrid.cellMeters))
+                ),
+              };
+              const fwdGridE = -Math.sin(pose.yawRad);
+              const fwdGridN = Math.cos(pose.yawRad);
+              const blockCell = {
+                x: Math.max(
+                  0,
+                  Math.min(
+                    p.patchGrid.size - 1,
+                    Math.round(halfG + (pose.eastM + fwdGridE * Math.max(8, p.patchGrid.cellMeters)) / p.patchGrid.cellMeters)
+                  )
+                ),
+                y: Math.max(
+                  0,
+                  Math.min(
+                    p.patchGrid.size - 1,
+                    Math.round(halfG - (pose.northM + fwdGridN * Math.max(8, p.patchGrid.cellMeters)) / p.patchGrid.cellMeters)
+                  )
+                ),
+              };
+              if (
+                (blockCell.x !== roverCellNow.x || blockCell.y !== roverCellNow.y) &&
+                !localBlockedCells.some((c) => c.x === blockCell.x && c.y === blockCell.y)
+              ) {
+                localBlockedCells.push(blockCell);
+              }
+
+              if (agentReplans >= 12) {
+                lastControlThrottle = 0;
+                lastControlSteer = 0;
+                const stopMsg =
+                  'ზედმეტად ბევრი დაბრკოლება (>12 ხელახალი დაგეგმვა) — როვერი უსაფრთხოდ გაჩერდა.';
+                emitEvent('fail', stopMsg, 0);
+                callbacksRef.current.onAgentSafetyStop?.(stopMsg);
+                callbacksRef.current.onAgentStateChange({
+                  active: false,
+                  completed: false,
+                  progressPct: computeProgressPct(p.agentPath.length, agentWaypointIdx, false),
+                  globalDistanceKm: agentGlobalDistKm,
+                  actualDistanceKm: agentActualMeters / 1000,
+                  localDetours: agentDetours,
+                  localDetourMeters: agentDetourMeters,
+                  replans: agentReplans,
+                  rocksAvoided: agentRocksAvoided,
+                  craterRimsAvoided: agentCraterRimsAvoided,
+                  collisions: agentCollisions,
+                  detourActive: false,
+                });
+              } else {
+                const replan = findSafeRouteAStar(
+                  {
+                    size: p.patchGrid.size,
+                    cellMeters: p.patchGrid.cellMeters,
+                    heights: p.patchGrid.heights,
+                  },
+                  {
+                    start: roverCellNow,
+                    goal: p.goalCell,
+                    maxSlopeDeg: p.forbiddenDeg,
+                    avoidCraters: p.avoidCraters,
+                    rockMarginM: p.rockMarginM,
+                    mode: p.planningMode,
+                    blockedCells: localBlockedCells,
+                  }
+                );
+
+                if (replan.found && replan.path.length > 0) {
+                  agentReplans++;
+                  agentWaypointIdx = 0;
+                  const reasonText = agentOut.blockedByForbidden
+                    ? `გადავგეგმე მარშრუტი (#${agentReplans}) ციცაბო ფერდობის არიდებით`
+                    : `გადავგეგმე მარშრუტი (#${agentReplans}) ლოკალური დაბრკოლების გამო`;
+                  emitEvent('replan', reasonText, 0);
+                  callbacksRef.current.onAgentReplanned?.(
+                    replan.path,
+                    agentReplans,
+                    agentOut.blockedByForbidden
+                      ? 'აკრძალული ფერდობის არიდება'
+                      : 'ლოკალური დაბრკოლების შემოვლა'
+                  );
+                } else {
+                  lastControlThrottle = 0;
+                  lastControlSteer = 0;
+                  const stopMsg =
+                    replan.reason ||
+                    'უსაფრთხო შემოვლითი გზა ვერ მოიძებნა — როვერი უსაფრთხოდ გაჩერდა.';
+                  emitEvent('fail', stopMsg, 0);
+                  callbacksRef.current.onAgentSafetyStop?.(stopMsg);
+                  callbacksRef.current.onAgentStateChange({
+                    active: false,
+                    completed: false,
+                    progressPct: computeProgressPct(p.agentPath.length, agentWaypointIdx, false),
+                    globalDistanceKm: agentGlobalDistKm,
+                    actualDistanceKm: agentActualMeters / 1000,
+                    localDetours: agentDetours,
+                    localDetourMeters: agentDetourMeters,
+                    replans: agentReplans,
+                    rocksAvoided: agentRocksAvoided,
+                    craterRimsAvoided: agentCraterRimsAvoided,
+                    collisions: agentCollisions,
+                    detourActive: false,
+                  });
+                }
+              }
+            }
           }
+
+          throttle = lastControlThrottle;
+          steer = lastControlSteer;
         }
       }
 
@@ -1359,7 +1709,10 @@ export function MissionDrive3DView({
           };
           if (!isRockBlocked) {
             isRockBlocked = true;
-            if (p.autoAgentActive) agentCollisions++;
+            if (p.autoAgentActive) {
+              agentCollisions++;
+              emitEvent('collision', 'დაფიქსირდა სტატისტიკურ ქვასთან კონტაქტი', 500);
+            }
             lunarAudio.playCollision();
             callbacksRef.current.onCollision(
               outcome.slopeDeg,
@@ -1382,7 +1735,14 @@ export function MissionDrive3DView({
 
           if (outcome.collided) {
             isSlopeBlocked = true;
-            if (p.autoAgentActive) agentCollisions++;
+            if (p.autoAgentActive) {
+              agentCollisions++;
+              emitEvent(
+                'collision',
+                `დაფიქსირდა აკრძალული დახრილობა (${outcome.slopeDeg.toFixed(1)}° ≥ ${p.forbiddenDeg}°)`,
+                500
+              );
+            }
             lunarAudio.playCollision();
             callbacksRef.current.onCollision(outcome.slopeDeg, 'slope');
           } else if (outcome.slopeDeg < p.forbiddenDeg) {
@@ -1531,6 +1891,11 @@ export function MissionDrive3DView({
 
       sunLight.position.set(pose.eastM + sx, roverY + sy, -pose.northM + sz);
       sunLight.target.position.set(pose.eastM, roverY, -pose.northM);
+      earthshineLight.position.set(
+        pose.eastM + eLocal.x * 220,
+        roverY + Math.max(12, eLocal.y * 220),
+        -pose.northM + eLocal.z * 220
+      );
       earthshineLight.target.position.set(pose.eastM, roverY, -pose.northM);
 
       if (beaconGroup.visible && !reducedMotion && !p.paused) {
@@ -1641,6 +2006,9 @@ export function MissionDrive3DView({
       if (nowMs - lastSensorPushMs > 105) {
         lastSensorPushMs = nowMs;
         callbacksRef.current.onSensorUpdate(sensorScan);
+        if (latestPerception) {
+          callbacksRef.current.onPerceptionUpdate?.(latestPerception);
+        }
       }
 
       if (p.autoAgentActive && nowMs - lastAgentPushMs > 180) {
@@ -1648,14 +2016,48 @@ export function MissionDrive3DView({
         callbacksRef.current.onAgentStateChange({
           active: true,
           completed: false,
+          progressPct: computeProgressPct(p.agentPath.length, agentWaypointIdx, false),
           globalDistanceKm: agentGlobalDistKm,
           actualDistanceKm: agentActualMeters / 1000,
           localDetours: agentDetours,
           localDetourMeters: agentDetourMeters,
+          replans: agentReplans,
+          rocksAvoided: agentRocksAvoided,
+          craterRimsAvoided: agentCraterRimsAvoided,
           collisions: agentCollisions,
           detourActive: agentDetourActive,
         });
       }
+
+      const curW = mount.clientWidth || window.innerWidth;
+      const curH = mount.clientHeight || window.innerHeight;
+      const skyLabels = skyEnv.update({
+        camera,
+        viewportWidth: curW,
+        viewportHeight: curH,
+        pixelRatio: renderer.getPixelRatio(),
+        ephemeris: p.ephemeris,
+        skySettings: p.skySettings,
+        sunDirWorldOverride: p.skySettings.autoSunFromTime ? undefined : _sunDirLocal,
+        isDirOccluded: (dirWorld) => {
+          if (dirWorld.y < -0.025) return true;
+          const camE = camera.position.x;
+          const camN = -camera.position.z;
+          const camY = camera.position.y;
+          for (const dist of [40, 110, 240, 520, 960]) {
+            const hGround = sampleVisualSurfaceHeightMeters(
+              effCtx,
+              camE + dirWorld.x * dist,
+              camN - dirWorld.z * dist
+            );
+            if (hGround > camY + dirWorld.y * dist + 0.3) {
+              return true;
+            }
+          }
+          return false;
+        },
+      });
+      skyOverlayPoolRef.current?.update(skyLabels);
 
       renderer.render(scene, camera);
       if (isSoftwareGl) {
@@ -1696,8 +2098,7 @@ export function MissionDrive3DView({
       sensorPinMat.dispose();
       dustGeo.dispose();
       dustMat.dispose();
-      starGeo.dispose();
-      starMat.dispose();
+      skyEnv.dispose();
       routeMesh.geometry.dispose();
       if (routeGeo && routeGeo !== routeMesh.geometry) {
         routeGeo.dispose();
@@ -1722,6 +2123,7 @@ export function MissionDrive3DView({
           quality !== 'low' ? 'lunar-grade' : ''
         }`}
       />
+      <SkyAnnotationsLayer poolRef={skyOverlayPoolRef} />
       {showRedFlash && (
         <div
           aria-hidden="true"

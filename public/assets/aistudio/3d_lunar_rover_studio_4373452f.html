@@ -1,0 +1,953 @@
+<!DOCTYPE html>
+<html lang="ka">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>3D მთვარის რობოტი — Lunar Rover Studio</title>
+  <script src="https://cdn.tailwindcss.com/3.4.17"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <style>
+    * { box-sizing: border-box; user-select: none; -webkit-user-select: none; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background-color: #030712;
+      font-family: 'Inter', system-ui, -apple-system, sans-serif;
+      color: #f8fafc;
+    }
+    #canvas-container {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      z-index: 1;
+      touch-action: none;
+    }
+    .glass-panel {
+      background: rgba(15, 23, 42, 0.78);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      border: 1px solid rgba(148, 163, 184, 0.18);
+    }
+    .hud-btn {
+      transition: all 0.16s ease;
+    }
+    .hud-btn:active {
+      transform: scale(0.96);
+    }
+    .hud-btn.active {
+      background: rgba(56, 189, 248, 0.22);
+      border-color: rgba(56, 189, 248, 0.7);
+      color: #7dd3fc;
+    }
+    .thin-scroll::-webkit-scrollbar { width: 4px; }
+    .thin-scroll::-webkit-scrollbar-track { background: transparent; }
+    .thin-scroll::-webkit-scrollbar-thumb { background: rgba(148, 163, 184, 0.3); border-radius: 4px; }
+  </style>
+</head>
+<body>
+  <div id="canvas-container"></div>
+
+  <!-- Top Bar -->
+  <header class="fixed top-3 left-3 right-3 z-20 flex flex-wrap items-center justify-between gap-2 pointer-events-none">
+    <div class="glass-panel rounded-xl px-3.5 py-2 flex items-center gap-3 pointer-events-auto shadow-lg">
+      <div class="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse"></div>
+      <div>
+        <h1 class="text-sm sm:text-base font-bold tracking-tight text-slate-100 leading-tight">მთვარის რობოტი „სელენა-3D“</h1>
+        <p class="text-[11px] text-slate-400 leading-tight">6-ბორბლიანი ავტონომიური როვერი • 1/6g გრავიტაცია</p>
+      </div>
+    </div>
+
+    <div class="flex items-center gap-1.5 pointer-events-auto">
+      <button id="btn-toggle-ui" class="glass-panel hud-btn rounded-xl px-3 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800/80" title="პანელების დამალვა/ჩვენება">
+        პანელები
+      </button>
+      <button id="btn-export-obj" class="glass-panel hud-btn rounded-xl px-3 py-2 text-xs font-semibold text-sky-300 border-sky-500/40 hover:bg-sky-500/20 flex items-center gap-1.5" title="3D მოდელის გადმოწერა (.OBJ)">
+        <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M4 16v2a2 2 0 002 2h12a2 2 0 002-2v-2M7 10l5 5 5-5M12 15V3"/></svg>
+        <span>.OBJ გადმოწერა</span>
+      </button>
+    </div>
+  </header>
+
+  <!-- Telemetry & Camera Bar -->
+  <aside id="panel-telemetry" class="fixed top-20 left-3 z-20 glass-panel rounded-xl p-3 w-60 hidden md:block shadow-lg">
+    <div class="text-[11px] font-semibold tracking-wide text-slate-400 mb-2 flex items-center justify-between">
+      <span>ტელემეტრია</span>
+      <span id="telemetry-mode" class="text-sky-400">მზადყოფნა</span>
+    </div>
+    <div class="grid grid-cols-2 gap-2 text-xs">
+      <div class="bg-slate-900/70 rounded-lg p-2 border border-slate-800">
+        <div class="text-[10px] text-slate-400">სიჩქარე</div>
+        <div id="val-speed" class="font-mono font-semibold text-slate-100">0.00 მ/წმ</div>
+      </div>
+      <div class="bg-slate-900/70 rounded-lg p-2 border border-slate-800">
+        <div class="text-[10px] text-slate-400">დახრა</div>
+        <div id="val-tilt" class="font-mono font-semibold text-slate-100">0.0°</div>
+      </div>
+      <div class="bg-slate-900/70 rounded-lg p-2 border border-slate-800">
+        <div class="text-[10px] text-slate-400">ენერგია</div>
+        <div id="val-power" class="font-mono font-semibold text-emerald-400">98%</div>
+      </div>
+      <div class="bg-slate-900/70 rounded-lg p-2 border border-slate-800">
+        <div class="text-[10px] text-slate-400">მანძილი</div>
+        <div id="val-dist" class="font-mono font-semibold text-slate-100">0.0 მ</div>
+      </div>
+    </div>
+
+    <div class="mt-3 pt-2.5 border-t border-slate-800">
+      <div class="text-[11px] font-semibold tracking-wide text-slate-400 mb-1.5">კამერის რეჟიმი</div>
+      <div class="grid grid-cols-3 gap-1">
+        <button data-cam="orbit" class="cam-btn hud-btn active text-[11px] py-1.5 rounded-lg border border-slate-700 bg-slate-900/60">ორბიტა</button>
+        <button data-cam="follow" class="cam-btn hud-btn text-[11px] py-1.5 rounded-lg border border-slate-700 bg-slate-900/60">დევნა</button>
+        <button data-cam="mast" class="cam-btn hud-btn text-[11px] py-1.5 rounded-lg border border-slate-700 bg-slate-900/60">ანძა</button>
+      </div>
+    </div>
+  </aside>
+
+  <!-- Right Panel: Subsystems & Mechanisms -->
+  <aside id="panel-parts" class="fixed top-20 right-3 z-20 glass-panel rounded-xl p-3 w-64 max-h-[calc(100vh-12rem)] overflow-y-auto thin-scroll hidden sm:block shadow-lg">
+    <div class="text-[11px] font-semibold tracking-wide text-slate-400 mb-2">მექანიზმები</div>
+    <div class="grid grid-cols-2 gap-1.5 mb-3">
+      <button id="btn-autopilot" class="hud-btn text-xs py-1.5 px-2 rounded-lg border border-slate-700 bg-slate-900/70 hover:bg-slate-800">ავტო-სვლა</button>
+      <button id="btn-lights" class="hud-btn active text-xs py-1.5 px-2 rounded-lg border border-slate-700 bg-slate-900/70 hover:bg-slate-800">ფარები</button>
+      <button id="btn-solar" class="hud-btn active text-xs py-1.5 px-2 rounded-lg border border-slate-700 bg-slate-900/70 hover:bg-slate-800">მზის პანელი</button>
+      <button id="btn-arm" class="hud-btn text-xs py-1.5 px-2 rounded-lg border border-slate-700 bg-slate-900/70 hover:bg-slate-800">მკლავი</button>
+      <button id="btn-explode" class="hud-btn text-xs py-1.5 px-2 rounded-lg border border-slate-700 bg-slate-900/70 hover:bg-slate-800">დაშლილი ხედი</button>
+      <button id="btn-wireframe" class="hud-btn text-xs py-1.5 px-2 rounded-lg border border-slate-700 bg-slate-900/70 hover:bg-slate-800">ბადე (Mesh)</button>
+    </div>
+
+    <div class="text-[11px] font-semibold tracking-wide text-slate-400 mb-1.5">კომპონენტების ინსპექტორი</div>
+    <div id="parts-list" class="space-y-1">
+      <button data-part="all" class="part-btn w-full text-left text-xs px-2.5 py-1.5 rounded-lg bg-sky-500/20 border border-sky-500/50 text-sky-200 font-medium">სრული რობოტი</button>
+      <button data-part="chassis" class="part-btn w-full text-left text-xs px-2.5 py-1.5 rounded-lg bg-slate-900/60 border border-slate-800 text-slate-300 hover:bg-slate-800">1. თერმული შასი (MLI)</button>
+      <button data-part="suspension" class="part-btn w-full text-left text-xs px-2.5 py-1.5 rounded-lg bg-slate-900/60 border border-slate-800 text-slate-300 hover:bg-slate-800">2. Rocker-Bogie და ბორბლები</button>
+      <button data-part="solar" class="part-btn w-full text-left text-xs px-2.5 py-1.5 rounded-lg bg-slate-900/60 border border-slate-800 text-slate-300 hover:bg-slate-800">3. მზის პანელები</button>
+      <button data-part="mast" class="part-btn w-full text-left text-xs px-2.5 py-1.5 rounded-lg bg-slate-900/60 border border-slate-800 text-slate-300 hover:bg-slate-800">4. კამერის ანძა და LiDAR</button>
+      <button data-part="arm" class="part-btn w-full text-left text-xs px-2.5 py-1.5 rounded-lg bg-slate-900/60 border border-slate-800 text-slate-300 hover:bg-slate-800">5. გრუნტის ამღები მკლავი</button>
+      <button data-part="antenna" class="part-btn w-full text-left text-xs px-2.5 py-1.5 rounded-lg bg-slate-900/60 border border-slate-800 text-slate-300 hover:bg-slate-800">6. პარაბოლური ანტენა</button>
+    </div>
+
+    <div id="part-info" class="mt-2.5 p-2.5 rounded-lg bg-slate-900/85 border border-slate-800 text-[11px] text-slate-300 leading-relaxed">
+      აირჩიეთ კომპონენტი ტექნიკური დეტალების სანახავად. მაუსით/თითით შეგიძლიათ 3D მოდელის ტრიალი და მიახლოება.
+    </div>
+  </aside>
+
+  <!-- Bottom Controls: D-Pad + Quick Actions -->
+  <footer id="panel-controls" class="fixed bottom-3 left-3 right-3 z-20 flex items-end justify-between gap-3 pointer-events-none">
+    <!-- Drive D-Pad -->
+    <div class="glass-panel rounded-2xl p-2.5 pointer-events-auto shadow-lg flex items-center gap-3">
+      <div class="grid grid-cols-3 gap-1 w-28">
+        <div></div>
+        <button id="ctrl-up" class="hud-btn h-8 rounded-lg bg-slate-800/90 border border-slate-700 hover:bg-slate-700 flex items-center justify-center text-slate-200 font-bold" title="წინ (W / ↑)">▲</button>
+        <div></div>
+        <button id="ctrl-left" class="hud-btn h-8 rounded-lg bg-slate-800/90 border border-slate-700 hover:bg-slate-700 flex items-center justify-center text-slate-200 font-bold" title="მარცხნივ (A / ←)">◀</button>
+        <button id="ctrl-stop" class="hud-btn h-8 rounded-lg bg-rose-950/60 border border-rose-800/50 hover:bg-rose-900/70 flex items-center justify-center text-rose-300 text-[10px] font-bold" title="გაჩერება">■</button>
+        <button id="ctrl-right" class="hud-btn h-8 rounded-lg bg-slate-800/90 border border-slate-700 hover:bg-slate-700 flex items-center justify-center text-slate-200 font-bold" title="მარჯვნივ (D / →)">▶</button>
+        <div></div>
+        <button id="ctrl-down" class="hud-btn h-8 rounded-lg bg-slate-800/90 border border-slate-700 hover:bg-slate-700 flex items-center justify-center text-slate-200 font-bold" title="უკან (S / ↓)">▼</button>
+        <div></div>
+      </div>
+      <div class="hidden sm:block text-[11px] text-slate-400 leading-snug max-w-[140px]">
+        <div class="text-slate-200 font-medium mb-0.5">მართვა</div>
+        <div>WASD ან ისრები — სვლა</div>
+        <div>მაუსი / თითი — 3D ხედი</div>
+      </div>
+    </div>
+
+    <!-- Mobile quick toggles -->
+    <div class="glass-panel rounded-2xl p-2 pointer-events-auto shadow-lg flex items-center gap-1.5 sm:hidden">
+      <button id="mob-autopilot" class="hud-btn px-2.5 py-2 rounded-xl border border-slate-700 bg-slate-900/70 text-[11px]">ავტო</button>
+      <button id="mob-explode" class="hud-btn px-2.5 py-2 rounded-xl border border-slate-700 bg-slate-900/70 text-[11px]">დაშლა</button>
+      <button id="mob-arm" class="hud-btn px-2.5 py-2 rounded-xl border border-slate-700 bg-slate-900/70 text-[11px]">მკლავი</button>
+    </div>
+
+    <!-- Reset Position -->
+    <div class="glass-panel rounded-xl px-3 py-2 pointer-events-auto shadow-lg hidden sm:flex items-center gap-2">
+      <button id="btn-reset" class="hud-btn text-xs text-slate-300 hover:text-white flex items-center gap-1.5">
+        <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"/></svg>
+        <span>საწყის წერტილში დაბრუნება</span>
+      </button>
+    </div>
+  </footer>
+
+  <!-- Toast notification -->
+  <div id="toast" class="fixed bottom-24 left-1/2 -translate-x-1/2 z-30 glass-panel px-4 py-2 rounded-full text-xs font-medium text-sky-200 border-sky-500/40 opacity-0 pointer-events-none transition-opacity duration-300"></div>
+
+  <script>
+    (function () {
+      'use strict';
+
+      const PART_INFO = {
+        all: '„სელენა-3D“ — 6-ბორბლიანი მთვარის როვერი. აღჭურვილია Rocker-Bogie საკიდარით, ოქროსფერი MLI თერმოიზოლაციით (-170°C-დან +120°C-მდე დაცვა), LiDAR სკანერითა და გრუნტის ამღები მკლავით.',
+        chassis: 'თერმული შასი (Warm Electronics Box): დაფარულია მრავალფენიანი კაპტონის ოქროსფერი იზოლაციით (MLI), რომელიც იცავს ბორტ-კომპიუტერსა და ბატარეებს მთვარის ექსტრემალური ტემპერატურისგან.',
+        suspension: 'Rocker-Bogie საკიდარი და 6 ტიტანის ბორბალი: საშუალებას აძლევს რობოტს გადალახოს ბორბლის დიამეტრზე 1.5-ჯერ დიდი დაბრკოლებები და კრატერების ფერდობები გადაბრუნების გარეშე.',
+        solar: 'მზის პანელების ფრთები: მაღალი ეფექტურობის სამფენიანი ფოტოელემენტები (~300 ვტ), რომლებიც იკეცება მთვარის ღამის ან მტვრიანი მანევრების დროს.',
+        mast: 'სტერეო კამერის ანძა და LiDAR: 360°-იანი ლაზერული რუკის შედგენა და დაბრკოლებების ავტონომიური არიდება რეალურ დროში.',
+        arm: '3-ღერძიანი რობოტული მკლავი: აღჭურვილია რეგოლითის (მთვარის გრუნტის) ამღები ციცხვითა და სპექტრომეტრით მინერალების ანალიზისთვის.',
+        antenna: 'მაღალი გაძლიერების პარაბოლური ანტენა (X/Ka-band): უზრუნველყოფს პირდაპირ კავშირს დედამიწასთან 384,400 კმ მანძილზე.'
+      };
+
+      function makeSolarTexture() {
+        const c = document.createElement('canvas');
+        c.width = 256; c.height = 128;
+        const ctx = c.getContext('2d');
+        ctx.fillStyle = '#0f2547';
+        ctx.fillRect(0, 0, 256, 128);
+        ctx.strokeStyle = '#60a5fa';
+        ctx.lineWidth = 1.5;
+        for (let x = 0; x <= 256; x += 32) {
+          ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, 128); ctx.stroke();
+        }
+        for (let y = 0; y <= 128; y += 32) {
+          ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(256, y); ctx.stroke();
+        }
+        ctx.strokeStyle = 'rgba(226, 232, 240, 0.35)';
+        ctx.lineWidth = 0.7;
+        for (let x = 8; x < 256; x += 16) {
+          ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, 128); ctx.stroke();
+        }
+        const tex = new THREE.CanvasTexture(c);
+        tex.wrapS = THREE.RepeatWrapping;
+        tex.wrapT = THREE.RepeatWrapping;
+        return tex;
+      }
+
+      function makeFoilTexture() {
+        const c = document.createElement('canvas');
+        c.width = 128; c.height = 128;
+        const ctx = c.getContext('2d');
+        ctx.fillStyle = '#c89b2b';
+        ctx.fillRect(0, 0, 128, 128);
+        for (let i = 0; i < 450; i++) {
+          const x = Math.random() * 128;
+          const y = Math.random() * 128;
+          const s = 4 + Math.random() * 10;
+          ctx.fillStyle = Math.random() > 0.5 ? 'rgba(255,230,130,0.28)' : 'rgba(120,75,10,0.28)';
+          ctx.fillRect(x, y, s, s * 0.6);
+        }
+        const tex = new THREE.CanvasTexture(c);
+        tex.wrapS = THREE.RepeatWrapping;
+        tex.wrapT = THREE.RepeatWrapping;
+        return tex;
+      }
+
+      function makeRegolithTexture() {
+        const c = document.createElement('canvas');
+        c.width = 512; c.height = 512;
+        const ctx = c.getContext('2d');
+        ctx.fillStyle = '#52565e';
+        ctx.fillRect(0, 0, 512, 512);
+        for (let i = 0; i < 6000; i++) {
+          const x = Math.random() * 512;
+          const y = Math.random() * 512;
+          const r = 0.8 + Math.random() * 2.4;
+          const v = 55 + Math.floor(Math.random() * 55);
+          ctx.fillStyle = `rgb(${v},${v + 2},${v + 5})`;
+          ctx.fillRect(x, y, r, r);
+        }
+        const tex = new THREE.CanvasTexture(c);
+        tex.wrapS = THREE.RepeatWrapping;
+        tex.wrapT = THREE.RepeatWrapping;
+        tex.repeat.set(16, 16);
+        return tex;
+      }
+
+      const container = document.getElementById('canvas-container');
+      const scene = new THREE.Scene();
+      scene.background = new THREE.Color(0x02040a);
+      scene.fog = new THREE.FogExp2(0x02040a, 0.011);
+
+      const camera = new THREE.PerspectiveCamera(50, window.innerWidth / window.innerHeight, 0.1, 300);
+      const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+      renderer.setSize(window.innerWidth, window.innerHeight);
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+      renderer.shadowMap.enabled = true;
+      renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+      container.appendChild(renderer.domElement);
+
+      const ambientLight = new THREE.AmbientLight(0x334155, 0.65);
+      scene.add(ambientLight);
+
+      const sunLight = new THREE.DirectionalLight(0xfffbeb, 2.2);
+      sunLight.position.set(25, 32, 18);
+      sunLight.castShadow = true;
+      sunLight.shadow.mapSize.width = 2048;
+      sunLight.shadow.mapSize.height = 2048;
+      sunLight.shadow.camera.near = 2;
+      sunLight.shadow.camera.far = 100;
+      const d = 28;
+      sunLight.shadow.camera.left = -d;
+      sunLight.shadow.camera.right = d;
+      sunLight.shadow.camera.top = d;
+      sunLight.shadow.camera.bottom = -d;
+      scene.add(sunLight);
+
+      const earthLight = new THREE.DirectionalLight(0x38bdf8, 0.35);
+      earthLight.position.set(-20, 14, -22);
+      scene.add(earthLight);
+
+      const starGeo = new THREE.BufferGeometry();
+      const starCount = 1600;
+      const starPos = new Float32Array(starCount * 3);
+      for (let i = 0; i < starCount; i++) {
+        const theta = Math.random() * Math.PI * 2;
+        const phi = Math.acos(2 * Math.random() - 1);
+        const r = 120 + Math.random() * 40;
+        starPos[i * 3] = r * Math.sin(phi) * Math.cos(theta);
+        starPos[i * 3 + 1] = Math.abs(r * Math.cos(phi)) + 5;
+        starPos[i * 3 + 2] = r * Math.sin(phi) * Math.sin(theta);
+      }
+      starGeo.setAttribute('position', new THREE.BufferAttribute(starPos, 3));
+      const starMat = new THREE.PointsMaterial({ color: 0xe2e8f0, size: 0.45, sizeAttenuation: true });
+      scene.add(new THREE.Points(starGeo, starMat));
+
+      const earthMesh = new THREE.Mesh(
+        new THREE.SphereGeometry(3.8, 32, 32),
+        new THREE.MeshStandardMaterial({ color: 0x2563eb, emissive: 0x0f172a, roughness: 0.6 })
+      );
+      earthMesh.position.set(-48, 36, -65);
+      scene.add(earthMesh);
+
+      const craters = [
+        { x: 10, z: 12, r: 5.5, depth: 1.1 },
+        { x: -14, z: 8, r: 7.0, depth: 1.4 },
+        { x: 16, z: -15, r: 6.2, depth: 1.2 },
+        { x: -12, z: -18, r: 4.5, depth: 0.85 },
+        { x: 4, z: -9, r: 3.2, depth: 0.55 },
+        { x: -25, z: 22, r: 8.5, depth: 1.6 },
+        { x: 26, z: 20, r: 6.0, depth: 1.1 }
+      ];
+
+      function getTerrainHeight(x, z) {
+        let h = Math.sin(x * 0.08) * Math.cos(z * 0.08) * 0.55 + Math.sin(x * 0.22 + z * 0.17) * 0.18;
+        for (let i = 0; i < craters.length; i++) {
+          const c = craters[i];
+          const dx = x - c.x;
+          const dz = z - c.z;
+          const dist = Math.sqrt(dx * dx + dz * dz);
+          if (dist < c.r * 1.35) {
+            const norm = dist / c.r;
+            if (norm < 1.0) {
+              h -= c.depth * (1.0 - norm * norm);
+            } else {
+              const rim = 1.0 - (norm - 1.0) / 0.35;
+              h += c.depth * 0.22 * rim;
+            }
+          }
+        }
+        return h;
+      }
+
+      const terrainGeo = new THREE.PlaneGeometry(140, 140, 128, 128);
+      terrainGeo.rotateX(-Math.PI / 2);
+      const posAttr = terrainGeo.attributes.position;
+      for (let i = 0; i < posAttr.count; i++) {
+        const vx = posAttr.getX(i);
+        const vz = posAttr.getZ(i);
+        posAttr.setY(i, getTerrainHeight(vx, vz));
+      }
+      terrainGeo.computeVertexNormals();
+
+      const regolithTex = makeRegolithTexture();
+      const terrainMat = new THREE.MeshStandardMaterial({
+        map: regolithTex,
+        roughness: 0.94,
+        metalness: 0.04,
+        color: 0x94a3b8
+      });
+      const terrain = new THREE.Mesh(terrainGeo, terrainMat);
+      terrain.receiveShadow = true;
+      scene.add(terrain);
+
+      const rockMat = new THREE.MeshStandardMaterial({ color: 0x64748b, roughness: 0.9, metalness: 0.05 });
+      for (let i = 0; i < 55; i++) {
+        const rx = (Math.random() - 0.5) * 90;
+        const rz = (Math.random() - 0.5) * 90;
+        if (Math.hypot(rx, rz) < 5.5) continue;
+        const rScale = 0.2 + Math.random() * 0.65;
+        const rock = new THREE.Mesh(new THREE.DodecahedronGeometry(rScale, 0), rockMat);
+        rock.position.set(rx, getTerrainHeight(rx, rz) + rScale * 0.35, rz);
+        rock.rotation.set(Math.random() * 3, Math.random() * 3, Math.random() * 3);
+        rock.scale.set(1, 0.65 + Math.random() * 0.4, 0.9 + Math.random() * 0.4);
+        rock.castShadow = true;
+        rock.receiveShadow = true;
+        scene.add(rock);
+      }
+
+      const roverRoot = new THREE.Group();
+      roverRoot.name = 'LunarRover';
+      scene.add(roverRoot);
+
+      const foilTex = makeFoilTexture();
+      const solarTex = makeSolarTexture();
+
+      const matGoldFoil = new THREE.MeshStandardMaterial({
+        map: foilTex,
+        color: 0xfbbf24,
+        metalness: 0.85,
+        roughness: 0.32
+      });
+      const matChassisDark = new THREE.MeshStandardMaterial({ color: 0x1e293b, metalness: 0.65, roughness: 0.38 });
+      const matTitanium = new THREE.MeshStandardMaterial({ color: 0xcbd5e1, metalness: 0.82, roughness: 0.28 });
+      const matWheelTire = new THREE.MeshStandardMaterial({ color: 0x334155, metalness: 0.45, roughness: 0.68 });
+      const matSolar = new THREE.MeshStandardMaterial({ map: solarTex, metalness: 0.35, roughness: 0.22 });
+      const matLens = new THREE.MeshStandardMaterial({ color: 0x0ea5e9, emissive: 0x0284c7, emissiveIntensity: 0.6, metalness: 0.9, roughness: 0.1 });
+      const matDish = new THREE.MeshStandardMaterial({ color: 0xf1f5f9, metalness: 0.3, roughness: 0.35, side: THREE.DoubleSide });
+      const matLed = new THREE.MeshStandardMaterial({ color: 0xffffff, emissive: 0xe0f2fe, emissiveIntensity: 2.0 });
+
+      const partGroups = {
+        chassis: new THREE.Group(),
+        suspension: new THREE.Group(),
+        solar: new THREE.Group(),
+        mast: new THREE.Group(),
+        arm: new THREE.Group(),
+        antenna: new THREE.Group()
+      };
+      Object.keys(partGroups).forEach(k => {
+        partGroups[k].name = 'part_' + k;
+        roverRoot.add(partGroups[k]);
+      });
+
+      const chassisBody = new THREE.Mesh(new THREE.BoxGeometry(1.32, 0.52, 1.85), matGoldFoil);
+      chassisBody.position.set(0, 0.78, 0);
+      chassisBody.castShadow = true;
+      partGroups.chassis.add(chassisBody);
+
+      const topDeck = new THREE.Mesh(new THREE.BoxGeometry(1.42, 0.1, 1.95), matChassisDark);
+      topDeck.position.set(0, 1.07, 0);
+      topDeck.castShadow = true;
+      partGroups.chassis.add(topDeck);
+
+      const bumper = new THREE.Mesh(new THREE.BoxGeometry(1.25, 0.12, 0.14), matTitanium);
+      bumper.position.set(0, 0.66, 0.98);
+      partGroups.chassis.add(bumper);
+
+      const headLights = [];
+      [-0.42, 0.42].forEach(lx => {
+        const lamp = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.06, 0.08, 12), matLed);
+        lamp.rotation.x = Math.PI / 2;
+        lamp.position.set(lx, 0.72, 1.04);
+        partGroups.chassis.add(lamp);
+
+        const spot = new THREE.SpotLight(0xe0f2fe, 3.2, 22, Math.PI / 5, 0.45, 1.2);
+        spot.position.set(lx, 0.72, 1.06);
+        const target = new THREE.Object3D();
+        target.position.set(lx * 1.4, -0.3, 8.0);
+        roverRoot.add(target);
+        spot.target = target;
+        roverRoot.add(spot);
+        headLights.push(spot);
+      });
+
+      const wheels = [];
+      const wheelPositions = [
+        { x: -0.98, z: 1.15, steer: true },
+        { x: 0.98, z: 1.15, steer: true },
+        { x: -1.04, z: 0.0, steer: false },
+        { x: 1.04, z: 0.0, steer: false },
+        { x: -0.98, z: -1.15, steer: true },
+        { x: 0.98, z: -1.15, steer: true }
+      ];
+
+      function createWheel() {
+        const wGroup = new THREE.Group();
+        const tire = new THREE.Mesh(new THREE.CylinderGeometry(0.35, 0.35, 0.24, 24), matWheelTire);
+        tire.rotation.z = Math.PI / 2;
+        tire.castShadow = true;
+        wGroup.add(tire);
+
+        const hub = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.18, 0.26, 16), matTitanium);
+        hub.rotation.z = Math.PI / 2;
+        wGroup.add(hub);
+
+        for (let i = 0; i < 12; i++) {
+          const angle = (i / 12) * Math.PI * 2;
+          const cleat = new THREE.Mesh(new THREE.BoxGeometry(0.25, 0.035, 0.03), matTitanium);
+          cleat.position.set(0, Math.sin(angle) * 0.355, Math.cos(angle) * 0.355);
+          cleat.rotation.x = -angle;
+          wGroup.add(cleat);
+        }
+        return wGroup;
+      }
+
+      wheelPositions.forEach(wp => {
+        const steerPivot = new THREE.Group();
+        steerPivot.position.set(wp.x, 0.35, wp.z);
+        const wheelMesh = createWheel();
+        steerPivot.add(wheelMesh);
+        partGroups.suspension.add(steerPivot);
+        wheels.push({ pivot: steerPivot, mesh: wheelMesh, steer: wp.steer, isFront: wp.z > 0 });
+      });
+
+      [-1, 1].forEach(side => {
+        const sx = side * 0.82;
+        const mainStrut = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.08, 2.3), matTitanium);
+        mainStrut.position.set(sx, 0.62, 0);
+        mainStrut.castShadow = true;
+        partGroups.suspension.add(mainStrut);
+
+        const crossMount = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.06, 0.35, 10), matChassisDark);
+        crossMount.rotation.z = Math.PI / 2;
+        crossMount.position.set(side * 0.72, 0.74, 0);
+        partGroups.suspension.add(crossMount);
+
+        [-1.15, 0, 1.15].forEach(wz => {
+          const leg = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.32, 0.07), matTitanium);
+          leg.position.set(side * 0.9, 0.49, wz);
+          leg.rotation.z = side * -0.25;
+          partGroups.suspension.add(leg);
+        });
+      });
+
+      const solarWings = [];
+      [-1, 1].forEach(side => {
+        const pivot = new THREE.Group();
+        pivot.position.set(side * 0.72, 1.08, -0.05);
+        const panel = new THREE.Mesh(new THREE.BoxGeometry(1.35, 0.04, 1.45), matSolar);
+        panel.position.set(side * 0.68, 0, 0);
+        panel.castShadow = true;
+        pivot.add(panel);
+
+        const frame = new THREE.Mesh(new THREE.BoxGeometry(1.4, 0.03, 1.5), matTitanium);
+        frame.position.set(side * 0.68, -0.015, 0);
+        pivot.add(frame);
+
+        partGroups.solar.add(pivot);
+        solarWings.push({ pivot, side });
+      });
+
+      const mastPole = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.065, 0.92, 12), matTitanium);
+      mastPole.position.set(0.36, 1.54, 0.62);
+      mastPole.castShadow = true;
+      partGroups.mast.add(mastPole);
+
+      const mastHead = new THREE.Group();
+      mastHead.position.set(0.36, 2.02, 0.62);
+      const headBox = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.18, 0.24), matChassisDark);
+      headBox.castShadow = true;
+      mastHead.add(headBox);
+
+      [-0.12, 0.12].forEach(ex => {
+        const eye = new THREE.Mesh(new THREE.CylinderGeometry(0.045, 0.045, 0.06, 14), matLens);
+        eye.rotation.x = Math.PI / 2;
+        eye.position.set(ex, 0, 0.13);
+        mastHead.add(eye);
+      });
+
+      const lidar = new THREE.Mesh(new THREE.CylinderGeometry(0.07, 0.07, 0.08, 16), matLens);
+      lidar.position.set(0, 0.13, 0);
+      mastHead.add(lidar);
+      partGroups.mast.add(mastHead);
+
+      const armBase = new THREE.Group();
+      armBase.position.set(-0.38, 0.92, 0.95);
+      const shoulderMesh = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.09, 0.14, 12), matChassisDark);
+      armBase.add(shoulderMesh);
+
+      const upperArmPivot = new THREE.Group();
+      upperArmPivot.position.set(0, 0.05, 0);
+      const upperArmMesh = new THREE.Mesh(new THREE.BoxGeometry(0.07, 0.07, 0.65), matTitanium);
+      upperArmMesh.position.set(0, 0, 0.32);
+      upperArmMesh.castShadow = true;
+      upperArmPivot.add(upperArmMesh);
+
+      const forearmPivot = new THREE.Group();
+      forearmPivot.position.set(0, 0, 0.64);
+      const forearmMesh = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.06, 0.55), matGoldFoil);
+      forearmMesh.position.set(0, 0, 0.27);
+      forearmMesh.castShadow = true;
+      forearmPivot.add(forearmMesh);
+
+      const scoop = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.04, 0.18, 10, 1, false, 0, Math.PI), matTitanium);
+      scoop.rotation.z = Math.PI / 2;
+      scoop.position.set(0, -0.02, 0.58);
+      forearmPivot.add(scoop);
+
+      upperArmPivot.add(forearmPivot);
+      armBase.add(upperArmPivot);
+      partGroups.arm.add(armBase);
+
+      const antBase = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.07, 0.35, 10), matTitanium);
+      antBase.position.set(-0.36, 1.28, -0.58);
+      partGroups.antenna.add(antBase);
+
+      const dishPivot = new THREE.Group();
+      dishPivot.position.set(-0.36, 1.48, -0.58);
+      const dishPoints = [];
+      for (let i = 0; i <= 10; i++) {
+        const t = i / 10;
+        dishPoints.push(new THREE.Vector2(t * 0.42, t * t * 0.16));
+      }
+      const dishGeo = new THREE.LatheGeometry(dishPoints, 24);
+      const dishMesh = new THREE.Mesh(dishGeo, matDish);
+      dishMesh.rotation.x = Math.PI * 0.32;
+      dishMesh.castShadow = true;
+      dishPivot.add(dishMesh);
+
+      const feedHorn = new THREE.Mesh(new THREE.CylinderGeometry(0.015, 0.025, 0.24, 8), matChassisDark);
+      feedHorn.rotation.x = Math.PI * 0.32;
+      feedHorn.position.set(0, 0.1, 0.12);
+      dishPivot.add(feedHorn);
+      partGroups.antenna.add(dishPivot);
+
+      const state = {
+        x: 0, z: 0, yaw: 0,
+        speed: 0,
+        distance: 0,
+        wheelAngle: 0,
+        steerAngle: 0,
+        autopilot: false,
+        lightsOn: true,
+        solarDeployed: true,
+        solarProgress: 1,
+        armExtended: false,
+        armProgress: 0,
+        exploded: false,
+        explodeProgress: 0,
+        wireframe: false,
+        camMode: 'orbit',
+        selectedPart: 'all',
+        keys: { up: false, down: false, left: false, right: false }
+      };
+
+      let orbitTheta = 0.72;
+      let orbitPhi = 1.05;
+      let orbitDist = 6.2;
+      let isDragging = false;
+      let prevPointer = { x: 0, y: 0 };
+
+      const dom = renderer.domElement;
+      dom.addEventListener('pointerdown', e => {
+        isDragging = true;
+        prevPointer = { x: e.clientX, y: e.clientY };
+      });
+      window.addEventListener('pointermove', e => {
+        if (!isDragging) return;
+        const dx = e.clientX - prevPointer.x;
+        const dy = e.clientY - prevPointer.y;
+        prevPointer = { x: e.clientX, y: e.clientY };
+        orbitTheta -= dx * 0.007;
+        orbitPhi = Math.max(0.25, Math.min(Math.PI / 2 - 0.05, orbitPhi - dy * 0.007));
+      });
+      window.addEventListener('pointerup', () => { isDragging = false; });
+      dom.addEventListener('wheel', e => {
+        e.preventDefault();
+        orbitDist = Math.max(3.0, Math.min(18.0, orbitDist + e.deltaY * 0.005));
+      }, { passive: false });
+
+      window.addEventListener('keydown', e => {
+        if (e.key === 'ArrowUp' || e.key === 'w' || e.key === 'W') state.keys.up = true;
+        if (e.key === 'ArrowDown' || e.key === 's' || e.key === 'S') state.keys.down = true;
+        if (e.key === 'ArrowLeft' || e.key === 'a' || e.key === 'A') state.keys.left = true;
+        if (e.key === 'ArrowRight' || e.key === 'd' || e.key === 'D') state.keys.right = true;
+      });
+      window.addEventListener('keyup', e => {
+        if (e.key === 'ArrowUp' || e.key === 'w' || e.key === 'W') state.keys.up = false;
+        if (e.key === 'ArrowDown' || e.key === 's' || e.key === 'S') state.keys.down = false;
+        if (e.key === 'ArrowLeft' || e.key === 'a' || e.key === 'A') state.keys.left = false;
+        if (e.key === 'ArrowRight' || e.key === 'd' || e.key === 'D') state.keys.right = false;
+      });
+
+      function bindHold(id, key) {
+        const el = document.getElementById(id);
+        if (!el) return;
+        el.addEventListener('pointerdown', e => { e.preventDefault(); state.keys[key] = true; });
+        el.addEventListener('pointerup', () => { state.keys[key] = false; });
+        el.addEventListener('pointerleave', () => { state.keys[key] = false; });
+      }
+      bindHold('ctrl-up', 'up');
+      bindHold('ctrl-down', 'down');
+      bindHold('ctrl-left', 'left');
+      bindHold('ctrl-right', 'right');
+      document.getElementById('ctrl-stop').addEventListener('click', () => {
+        state.speed = 0;
+        state.autopilot = false;
+        updateToggleUI();
+      });
+
+      let toastTimer = null;
+      function showToast(msg) {
+        const t = document.getElementById('toast');
+        t.textContent = msg;
+        t.classList.remove('opacity-0');
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => t.classList.add('opacity-0'), 2600);
+      }
+
+      function updateToggleUI() {
+        document.getElementById('btn-autopilot').classList.toggle('active', state.autopilot);
+        document.getElementById('mob-autopilot').classList.toggle('active', state.autopilot);
+        document.getElementById('btn-lights').classList.toggle('active', state.lightsOn);
+        document.getElementById('btn-solar').classList.toggle('active', state.solarDeployed);
+        document.getElementById('btn-arm').classList.toggle('active', state.armExtended);
+        document.getElementById('mob-arm').classList.toggle('active', state.armExtended);
+        document.getElementById('btn-explode').classList.toggle('active', state.exploded);
+        document.getElementById('mob-explode').classList.toggle('active', state.exploded);
+        document.getElementById('btn-wireframe').classList.toggle('active', state.wireframe);
+      }
+
+      document.getElementById('btn-autopilot').addEventListener('click', () => {
+        state.autopilot = !state.autopilot;
+        updateToggleUI();
+        showToast(state.autopilot ? 'ავტო-პატრულირება ჩართულია' : 'ავტო-პატრულირება გამორთულია');
+      });
+      document.getElementById('mob-autopilot').addEventListener('click', () => document.getElementById('btn-autopilot').click());
+
+      document.getElementById('btn-lights').addEventListener('click', () => {
+        state.lightsOn = !state.lightsOn;
+        headLights.forEach(l => l.intensity = state.lightsOn ? 3.2 : 0);
+        matLed.emissiveIntensity = state.lightsOn ? 2.0 : 0.1;
+        updateToggleUI();
+      });
+
+      document.getElementById('btn-solar').addEventListener('click', () => {
+        state.solarDeployed = !state.solarDeployed;
+        updateToggleUI();
+      });
+
+      document.getElementById('btn-arm').addEventListener('click', () => {
+        state.armExtended = !state.armExtended;
+        updateToggleUI();
+      });
+      document.getElementById('mob-arm').addEventListener('click', () => document.getElementById('btn-arm').click());
+
+      document.getElementById('btn-explode').addEventListener('click', () => {
+        state.exploded = !state.exploded;
+        updateToggleUI();
+      });
+      document.getElementById('mob-explode').addEventListener('click', () => document.getElementById('btn-explode').click());
+
+      document.getElementById('btn-wireframe').addEventListener('click', () => {
+        state.wireframe = !state.wireframe;
+        [matGoldFoil, matChassisDark, matTitanium, matWheelTire, matSolar, matDish].forEach(m => {
+          m.wireframe = state.wireframe;
+        });
+        updateToggleUI();
+      });
+
+      document.querySelectorAll('.cam-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+          state.camMode = btn.dataset.cam;
+          document.querySelectorAll('.cam-btn').forEach(b => b.classList.toggle('active', b === btn));
+        });
+      });
+
+      document.querySelectorAll('.part-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const part = btn.dataset.part;
+          state.selectedPart = part;
+          document.querySelectorAll('.part-btn').forEach(b => {
+            const active = b === btn;
+            b.className = active
+              ? 'part-btn w-full text-left text-xs px-2.5 py-1.5 rounded-lg bg-sky-500/20 border border-sky-500/50 text-sky-200 font-medium'
+              : 'part-btn w-full text-left text-xs px-2.5 py-1.5 rounded-lg bg-slate-900/60 border border-slate-800 text-slate-300 hover:bg-slate-800';
+          });
+          document.getElementById('part-info').textContent = PART_INFO[part] || PART_INFO.all;
+
+          Object.keys(partGroups).forEach(k => {
+            const grp = partGroups[k];
+            const isMatch = part === 'all' || part === k;
+            grp.traverse(obj => {
+              if (obj.isMesh && obj.material) {
+                obj.visible = isMatch || part === 'all';
+              }
+            });
+          });
+          if (part !== 'all') {
+            showToast('ფოკუსი: ' + btn.textContent.replace(/^\d+\.\s*/, ''));
+          }
+        });
+      });
+
+      let uiVisible = true;
+      document.getElementById('btn-toggle-ui').addEventListener('click', () => {
+        uiVisible = !uiVisible;
+        document.getElementById('panel-telemetry').style.opacity = uiVisible ? '1' : '0';
+        document.getElementById('panel-parts').style.opacity = uiVisible ? '1' : '0';
+        document.getElementById('panel-telemetry').style.pointerEvents = uiVisible ? 'auto' : 'none';
+        document.getElementById('panel-parts').style.pointerEvents = uiVisible ? 'auto' : 'none';
+      });
+
+      document.getElementById('btn-reset').addEventListener('click', () => {
+        state.x = 0; state.z = 0; state.yaw = 0; state.speed = 0;
+        showToast('რობოტი დაბრუნდა საწყის წერტილში');
+      });
+
+      document.getElementById('btn-export-obj').addEventListener('click', () => {
+        roverRoot.updateMatrixWorld(true);
+        let objOutput = '# Selene-3D Lunar Rover Model\n';
+        let vertexOffset = 1;
+        roverRoot.traverse(child => {
+          if (!child.isMesh || !child.geometry) return;
+          const geom = child.geometry.clone();
+          geom.applyMatrix4(child.matrixWorld);
+          const pos = geom.attributes.position;
+          const idx = geom.index;
+          objOutput += `o ${child.name || 'rover_part'}\n`;
+          for (let i = 0; i < pos.count; i++) {
+            objOutput += `v ${pos.getX(i).toFixed(4)} ${pos.getY(i).toFixed(4)} ${pos.getZ(i).toFixed(4)}\n`;
+          }
+          if (idx) {
+            for (let i = 0; i < idx.count; i += 3) {
+              const a = idx.getX(i) + vertexOffset;
+              const b = idx.getX(i + 1) + vertexOffset;
+              const c = idx.getX(i + 2) + vertexOffset;
+              objOutput += `f ${a} ${b} ${c}\n`;
+            }
+          } else {
+            for (let i = 0; i < pos.count; i += 3) {
+              const a = i + vertexOffset;
+              const b = i + 1 + vertexOffset;
+              const c = i + 2 + vertexOffset;
+              objOutput += `f ${a} ${b} ${c}\n`;
+            }
+          }
+          vertexOffset += pos.count;
+        });
+
+        const blob = new Blob([objOutput], { type: 'text/plain;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = 'lunar_rover_3d.obj';
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        URL.revokeObjectURL(url);
+        showToast('3D მოდელი (.OBJ) გადმოწერილია!');
+      });
+
+      window.addEventListener('resize', () => {
+        camera.aspect = window.innerWidth / window.innerHeight;
+        camera.updateProjectionMatrix();
+        renderer.setSize(window.innerWidth, window.innerHeight);
+      });
+
+      let lastTime = performance.now();
+      let autoTime = 0;
+
+      function animate(now) {
+        requestAnimationFrame(animate);
+        const dt = Math.min((now - lastTime) / 1000, 0.05);
+        lastTime = now;
+
+        let targetSteer = 0;
+        if (state.autopilot) {
+          autoTime += dt;
+          state.speed = THREE.MathUtils.lerp(state.speed, 2.2, dt * 2.5);
+          targetSteer = Math.sin(autoTime * 0.45) * 0.42;
+        } else {
+          if (state.keys.up) state.speed = THREE.MathUtils.lerp(state.speed, 3.4, dt * 3.0);
+          else if (state.keys.down) state.speed = THREE.MathUtils.lerp(state.speed, -2.0, dt * 3.0);
+          else state.speed = THREE.MathUtils.lerp(state.speed, 0, dt * 4.0);
+
+          if (state.keys.left) targetSteer = 0.52;
+          if (state.keys.right) targetSteer = -0.52;
+        }
+
+        state.steerAngle = THREE.MathUtils.lerp(state.steerAngle, targetSteer, dt * 6);
+        if (Math.abs(state.speed) > 0.05) {
+          state.yaw += state.steerAngle * (state.speed / 2.6) * dt;
+        }
+
+        const vx = Math.sin(state.yaw) * state.speed * dt;
+        const vz = Math.cos(state.yaw) * state.speed * dt;
+        state.x = THREE.MathUtils.clamp(state.x + vx, -52, 52);
+        state.z = THREE.MathUtils.clamp(state.z + vz, -52, 52);
+        state.distance += Math.hypot(vx, vz);
+
+        const cosY = Math.cos(state.yaw);
+        const sinY = Math.sin(state.yaw);
+        const hF = getTerrainHeight(state.x + sinY * 1.15, state.z + cosY * 1.15);
+        const hB = getTerrainHeight(state.x - sinY * 1.15, state.z - cosY * 1.15);
+        const hL = getTerrainHeight(state.x - cosY * 0.98, state.z + sinY * 0.98);
+        const hR = getTerrainHeight(state.x + cosY * 0.98, state.z - sinY * 0.98);
+
+        const groundY = (hF + hB + hL + hR) * 0.25;
+        const pitch = Math.atan2(hB - hF, 2.3);
+        const roll = Math.atan2(hL - hR, 1.96);
+
+        roverRoot.position.set(state.x, groundY, state.z);
+        roverRoot.rotation.order = 'YXZ';
+        roverRoot.rotation.y = state.yaw;
+        roverRoot.rotation.x = THREE.MathUtils.lerp(roverRoot.rotation.x, pitch, dt * 8);
+        roverRoot.rotation.z = THREE.MathUtils.lerp(roverRoot.rotation.z, roll, dt * 8);
+
+        state.wheelAngle += (state.speed * dt) / 0.35;
+        wheels.forEach(w => {
+          w.mesh.rotation.x = state.wheelAngle;
+          if (w.steer) {
+            w.pivot.rotation.y = w.isFront ? state.steerAngle * 0.65 : -state.steerAngle * 0.65;
+          }
+        });
+
+        state.solarProgress = THREE.MathUtils.lerp(state.solarProgress, state.solarDeployed ? 1 : 0, dt * 3.5);
+        solarWings.forEach(sw => {
+          sw.pivot.rotation.z = sw.side * (1 - state.solarProgress) * 1.38;
+        });
+
+        state.armProgress = THREE.MathUtils.lerp(state.armProgress, state.armExtended ? 1 : 0, dt * 3.0);
+        upperArmPivot.rotation.x = -0.35 + state.armProgress * 0.68;
+        forearmPivot.rotation.x = 0.75 - state.armProgress * 0.45;
+        armBase.rotation.y = Math.sin(now * 0.001) * 0.12 * state.armProgress;
+
+        mastHead.rotation.y = Math.sin(now * 0.0008) * 0.35;
+
+        state.explodeProgress = THREE.MathUtils.lerp(state.explodeProgress, state.exploded ? 1 : 0, dt * 4.5);
+        const ep = state.explodeProgress;
+        partGroups.chassis.position.set(0, ep * 0.55, 0);
+        partGroups.suspension.position.set(0, -ep * 0.35, 0);
+        partGroups.solar.position.set(0, ep * 1.15, 0);
+        partGroups.mast.position.set(ep * 0.55, ep * 1.25, ep * 0.4);
+        partGroups.arm.position.set(-ep * 0.55, ep * 0.35, ep * 0.75);
+        partGroups.antenna.position.set(-ep * 0.55, ep * 1.05, -ep * 0.65);
+
+        if (state.camMode === 'orbit') {
+          const cx = state.x + orbitDist * Math.sin(orbitPhi) * Math.sin(orbitTheta);
+          const cy = groundY + 0.9 + orbitDist * Math.cos(orbitPhi);
+          const cz = state.z + orbitDist * Math.sin(orbitPhi) * Math.cos(orbitTheta);
+          camera.position.lerp(new THREE.Vector3(cx, Math.max(groundY + 0.4, cy), cz), 0.18);
+          camera.lookAt(state.x, groundY + 0.85, state.z);
+        } else if (state.camMode === 'follow') {
+          const fx = state.x - sinY * 5.2;
+          const fz = state.z - cosY * 5.2;
+          const fy = groundY + 2.6;
+          camera.position.lerp(new THREE.Vector3(fx, fy, fz), 0.08);
+          camera.lookAt(state.x + sinY * 1.5, groundY + 0.85, state.z + cosY * 1.5);
+        } else if (state.camMode === 'mast') {
+          const mx = state.x + sinY * 0.9;
+          const mz = state.z + cosY * 0.9;
+          camera.position.set(mx, groundY + 2.15, mz);
+          camera.lookAt(state.x + sinY * 8, groundY + 1.0, state.z + cosY * 8);
+        }
+
+        document.getElementById('val-speed').textContent = Math.abs(state.speed).toFixed(2) + ' მ/წმ';
+        document.getElementById('val-tilt').textContent = (Math.abs(pitch) * 57.3).toFixed(1) + '°';
+        document.getElementById('val-dist').textContent = state.distance.toFixed(1) + ' მ';
+        document.getElementById('telemetry-mode').textContent = state.autopilot ? 'ავტო-სვლა' : (Math.abs(state.speed) > 0.1 ? 'მოძრაობა' : 'მზადყოფნა');
+
+        renderer.render(scene, camera);
+      }
+
+      function initCameraPos() {
+        const gy = getTerrainHeight(state.x, state.z);
+        const cx = state.x + orbitDist * Math.sin(orbitPhi) * Math.sin(orbitTheta);
+        const cy = gy + 0.9 + orbitDist * Math.cos(orbitPhi);
+        const cz = state.z + orbitDist * Math.sin(orbitPhi) * Math.cos(orbitTheta);
+        camera.position.set(cx, Math.max(gy + 0.4, cy), cz);
+        camera.lookAt(state.x, gy + 0.85, state.z);
+      }
+
+      window.onload = function () {
+        initCameraPos();
+        updateToggleUI();
+        requestAnimationFrame(animate);
+      };
+    })();
+  </script>
+</body>
+</html>

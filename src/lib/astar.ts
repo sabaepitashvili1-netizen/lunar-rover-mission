@@ -9,10 +9,16 @@ export interface GridInput {
   heights: ArrayLike<number>;
 }
 
+export type PlanningMode = 'safest' | 'balanced' | 'fastest';
+
 export interface AStarOptions {
   start: Point;
   goal: Point;
   maxSlopeDeg: number;
+  avoidCraters?: boolean;
+  rockMarginM?: number;
+  mode?: PlanningMode;
+  blockedCells?: ReadonlyArray<Point>;
 }
 
 export interface AStarResult {
@@ -25,6 +31,9 @@ export interface AStarResult {
   steepestSlopeDeg: number;
   totalCost: number;
   stepSlopesDeg: number[];
+  uphillMeters?: number;
+  riskScore?: number;
+  craterRimsAvoided?: number;
   reason?: string;
 }
 
@@ -143,9 +152,81 @@ function isInBounds(p: Point, size: number): boolean {
 }
 
 /**
+ * Classifies crater bowls (1) and crater rims / caution rings (2) from real DEM heights
+ * using local discrete Laplacian curvature and local neighbor relief.
+ */
+export function buildCraterHazardMask(grid: GridInput): Uint8Array {
+  const { size, cellMeters, heights } = grid;
+  const total = size * size;
+  const mask = new Uint8Array(total); // 0 = normal, 1 = crater bowl, 2 = crater rim/margin
+  if (size < 3 || cellMeters <= 0) return mask;
+
+  const bowlThreshold = Math.max(0.03, 0.35 / Math.max(5, cellMeters));
+  const basinDepthM = Math.max(0.8, cellMeters * 0.05);
+
+  for (let y = 1; y < size - 1; y++) {
+    for (let x = 1; x < size - 1; x++) {
+      const idx = y * size + x;
+      const hC = heights[idx];
+      const hL = heights[idx - 1];
+      const hR = heights[idx + 1];
+      const hU = heights[idx - size];
+      const hD = heights[idx + size];
+      const avgN = 0.25 * (hL + hR + hU + hD);
+      const lapNorm = (avgN - hC) / cellMeters;
+
+      let isBowl = lapNorm > bowlThreshold;
+      if (!isBowl && x >= 2 && x < size - 2 && y >= 2 && y < size - 2) {
+        const ring2 =
+          (heights[y * size + (x - 2)] +
+            heights[y * size + (x + 2)] +
+            heights[(y - 2) * size + x] +
+            heights[(y + 2) * size + x] +
+            heights[(y - 2) * size + (x - 2)] +
+            heights[(y - 2) * size + (x + 2)] +
+            heights[(y + 2) * size + (x - 2)] +
+            heights[(y + 2) * size + (x + 2)]) /
+          8;
+        if (ring2 - hC > basinDepthM && avgN - hC >= -0.05) {
+          isBowl = true;
+        }
+      }
+
+      if (isBowl) {
+        mask[idx] = 1; // concave bowl
+      }
+    }
+  }
+
+  // Mark 1-cell ring adjacent to crater bowls as crater rim / margin if not already bowl
+  for (let y = 1; y < size - 1; y++) {
+    for (let x = 1; x < size - 1; x++) {
+      const idx = y * size + x;
+      if (mask[idx] === 1) continue;
+      let nearBowl = false;
+      for (let dy = -1; dy <= 1 && !nearBowl; dy++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          if (dx === 0 && dy === 0) continue;
+          if (mask[(y + dy) * size + (x + dx)] === 1) {
+            nearBowl = true;
+            break;
+          }
+        }
+      }
+      if (nearBowl) {
+        mask[idx] = 2; // crater rim / edge caution
+      }
+    }
+  }
+
+  return mask;
+}
+
+/**
  * Finds an optimal safe lunar rover route using A* across 8-connected cells.
- * Cost per move = distance * (1 + 4 * (slope / maxSlopeDeg)^2).
- * Edges with slope > maxSlopeDeg are forbidden.
+ * Cost combines distance, quadratic slope penalty, uphill gravitational energy,
+ * crater-rim avoidance caution zones, and rock margin proximity.
+ * Edges with slope > maxSlopeDeg (or cells in blockedCells) are strictly forbidden.
  * Heuristic = Euclidean horizontal distance in meters (admissible & consistent).
  */
 export function findSafeRouteAStar(
@@ -153,7 +234,15 @@ export function findSafeRouteAStar(
   options: AStarOptions
 ): AStarResult {
   const { size, cellMeters, heights } = grid;
-  const { start, goal, maxSlopeDeg } = options;
+  const {
+    start,
+    goal,
+    maxSlopeDeg,
+    avoidCraters = true,
+    rockMarginM = 1.5,
+    mode = 'balanced',
+    blockedCells,
+  } = options;
 
   if (!Number.isInteger(size) || size < 1 || heights.length !== size * size) {
     return {
@@ -166,6 +255,9 @@ export function findSafeRouteAStar(
       steepestSlopeDeg: 0,
       totalCost: 0,
       stepSlopesDeg: [],
+      uphillMeters: 0,
+      riskScore: 100,
+      craterRimsAvoided: 0,
       reason: 'რელიეფის ბადე არავალიდურია.',
     };
   }
@@ -181,6 +273,9 @@ export function findSafeRouteAStar(
       steepestSlopeDeg: 0,
       totalCost: 0,
       stepSlopesDeg: [],
+      uphillMeters: 0,
+      riskScore: 100,
+      craterRimsAvoided: 0,
       reason: 'საწყისი ან საბოლოო წერტილი რუკის საზღვრებს გარეთაა.',
     };
   }
@@ -196,6 +291,9 @@ export function findSafeRouteAStar(
       steepestSlopeDeg: 0,
       totalCost: 0,
       stepSlopesDeg: [],
+      uphillMeters: 0,
+      riskScore: 100,
+      craterRimsAvoided: 0,
       reason: 'დასაშვები დახრილობის ზღვარი უნდა იყოს 0°-დან 89°-მდე.',
     };
   }
@@ -214,10 +312,85 @@ export function findSafeRouteAStar(
       steepestSlopeDeg: 0,
       totalCost: 0,
       stepSlopesDeg: [],
+      uphillMeters: 0,
+      riskScore: 0,
+      craterRimsAvoided: 0,
     };
   }
 
   const totalCells = size * size;
+  const blockedMask = new Uint8Array(totalCells);
+  if (blockedCells && blockedCells.length > 0) {
+    for (let i = 0; i < blockedCells.length; i++) {
+      const bc = blockedCells[i];
+      if (isInBounds(bc, size)) {
+        const bIdx = bc.y * size + bc.x;
+        if (bIdx !== startIdx) {
+          blockedMask[bIdx] = 1;
+        }
+      }
+    }
+  }
+
+  if (blockedMask[goalIdx]) {
+    return {
+      found: false,
+      path: [],
+      explored: [],
+      exploredCount: 0,
+      distanceMeters: 0,
+      distanceKm: 0,
+      steepestSlopeDeg: 0,
+      totalCost: 0,
+      stepSlopesDeg: [],
+      uphillMeters: 0,
+      riskScore: 100,
+      craterRimsAvoided: 0,
+      reason: 'მიზნის წერტილი ბლოკირებულ ან აკრძალულ უბანზე მდებარეობს.',
+    };
+  }
+
+  // Verify goal has at least one traversable incoming neighbor slope
+  let goalHasSafeNeighbor = false;
+  const goalH = heights[goalIdx];
+  const slopeEpsilon = 1e-9;
+  for (let d = 0; d < DIRS.length; d++) {
+    const nx = goal.x + DIRS[d][0];
+    const ny = goal.y + DIRS[d][1];
+    if (nx < 0 || nx >= size || ny < 0 || ny >= size) continue;
+    const nIdx = ny * size + nx;
+    if (blockedMask[nIdx]) continue;
+    const s = edgeSlopeDeg(heights[nIdx], goalH, DIRS[d][0], DIRS[d][1], cellMeters);
+    if (s <= maxSlopeDeg + slopeEpsilon) {
+      goalHasSafeNeighbor = true;
+      break;
+    }
+  }
+  if (!goalHasSafeNeighbor) {
+    return {
+      found: false,
+      path: [],
+      explored: [{ x: start.x, y: start.y }],
+      exploredCount: 1,
+      distanceMeters: 0,
+      distanceKm: 0,
+      steepestSlopeDeg: 0,
+      totalCost: 0,
+      stepSlopesDeg: [],
+      uphillMeters: 0,
+      riskScore: 100,
+      craterRimsAvoided: 0,
+      reason: `მიზანი (${goal.x}, ${goal.y}) ციცაბო კლდეზე ან კრატერის ჩაკეტილ ფერდობზეა (> ${maxSlopeDeg.toFixed(0)}°).`,
+    };
+  }
+
+  const craterMask = avoidCraters ? buildCraterHazardMask(grid) : new Uint8Array(totalCells);
+
+  const slopeWeight = mode === 'safest' ? 7.0 : mode === 'fastest' ? 1.8 : 4.0;
+  const uphillWeight = mode === 'safest' ? 2.4 : mode === 'fastest' ? 0.6 : 1.5;
+  const craterWeight = mode === 'safest' ? 2.2 : mode === 'fastest' ? 0.6 : 1.4;
+  const marginFactor = Math.max(0, Math.min(3, rockMarginM / 2));
+
   const gScore = new Float64Array(totalCells);
   gScore.fill(Infinity);
   const parent = new Int32Array(totalCells);
@@ -230,7 +403,6 @@ export function findSafeRouteAStar(
   open.push(startIdx, startH);
 
   const explored: Point[] = [];
-  const slopeEpsilon = 1e-9;
 
   while (open.length > 0) {
     const current = open.pop()!;
@@ -244,7 +416,6 @@ export function findSafeRouteAStar(
     explored.push({ x: cx, y: cy });
 
     if (cIdx === goalIdx) {
-      // Reconstruct path
       const revPath: Point[] = [];
       let cur = goalIdx;
       while (cur !== -1) {
@@ -255,6 +426,9 @@ export function findSafeRouteAStar(
 
       let distanceMeters = 0;
       let steepestSlopeDeg = 0;
+      let uphillMeters = 0;
+      let slopeSum = 0;
+      let craterTouches = 0;
       const stepSlopesDeg: number[] = [];
 
       for (let i = 1; i < revPath.length; i++) {
@@ -268,8 +442,26 @@ export function findSafeRouteAStar(
         const s = edgeSlopeDeg(hFrom, hTo, dx, dy, cellMeters);
         distanceMeters += dist;
         stepSlopesDeg.push(s);
+        slopeSum += s;
         if (s > steepestSlopeDeg) steepestSlopeDeg = s;
+        if (hTo > hFrom) uphillMeters += hTo - hFrom;
+        if (craterMask[next.y * size + next.x] > 0) craterTouches++;
       }
+
+      const baseline = computeStraightLineBaseline(grid, start, goal, maxSlopeDeg);
+      let baselineCraterHits = 0;
+      for (let i = 0; i < baseline.cells.length; i++) {
+        const bc = baseline.cells[i];
+        if (craterMask[bc.y * size + bc.x] > 0) baselineCraterHits++;
+      }
+      const craterRimsAvoided = Math.max(0, baselineCraterHits - craterTouches);
+
+      const meanSlope = stepSlopesDeg.length > 0 ? slopeSum / stepSlopesDeg.length : 0;
+      const slopeRatio = maxSlopeDeg > 0 ? steepestSlopeDeg / maxSlopeDeg : 0;
+      const meanRatio = maxSlopeDeg > 0 ? meanSlope / maxSlopeDeg : 0;
+      const riskScore = Math.round(
+        Math.max(0, Math.min(100, slopeRatio * 55 + meanRatio * 35 + craterTouches * 3))
+      );
 
       return {
         found: true,
@@ -281,6 +473,9 @@ export function findSafeRouteAStar(
         steepestSlopeDeg,
         totalCost: gScore[goalIdx],
         stepSlopesDeg,
+        uphillMeters: Math.round(uphillMeters * 10) / 10,
+        riskScore,
+        craterRimsAvoided,
       };
     }
 
@@ -295,10 +490,11 @@ export function findSafeRouteAStar(
 
       if (nx < 0 || nx >= size || ny < 0 || ny >= size) continue;
       const nIdx = ny * size + nx;
-      if (closed[nIdx]) continue;
+      if (closed[nIdx] || blockedMask[nIdx]) continue;
 
       const horizDist = Math.hypot(dx, dy) * cellMeters;
-      const dh = Math.abs(heights[nIdx] - hFrom);
+      const hTo = heights[nIdx];
+      const dh = Math.abs(hTo - hFrom);
       const slopeDeg = (Math.atan(dh / horizDist) * 180) / Math.PI;
 
       if (slopeDeg > maxSlopeDeg + slopeEpsilon) {
@@ -306,7 +502,19 @@ export function findSafeRouteAStar(
       }
 
       const ratio = maxSlopeDeg === 0 ? 0 : slopeDeg / maxSlopeDeg;
-      const stepCost = horizDist * (1 + 4 * ratio * ratio);
+      const climbM = hTo > hFrom ? hTo - hFrom : 0;
+      const cState = craterMask[nIdx];
+      const craterMult =
+        cState === 1
+          ? (3.2 + marginFactor * 0.8) * craterWeight
+          : cState === 2
+            ? (1.4 + marginFactor * 0.45) * craterWeight
+            : 0;
+
+      const stepCost =
+        horizDist * (1 + slopeWeight * ratio * ratio + craterMult) +
+        climbM * uphillWeight;
+
       const tentativeG = gCur + stepCost;
 
       if (tentativeG < gScore[nIdx]) {
@@ -328,6 +536,9 @@ export function findSafeRouteAStar(
     steepestSlopeDeg: 0,
     totalCost: 0,
     stepSlopesDeg: [],
+    uphillMeters: 0,
+    riskScore: 100,
+    craterRimsAvoided: 0,
     reason: `დახრილობის ${maxSlopeDeg.toFixed(0)}° ზღვარში უსაფრთხო მარშრუტი ვერ მოიძებნა.`,
   };
 }

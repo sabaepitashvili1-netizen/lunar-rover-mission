@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { Point } from '../lib/astar.ts';
+import type { ForwardSensorScan, RoverPerception } from '../lib/roverSensing.ts';
 import {
   computeCellMaxSlopes,
   computeHillshade,
@@ -16,6 +17,8 @@ interface MissionMinimapProps {
   cautionDeg: number;
   forbiddenDeg: number;
   showSlopeOverlay: boolean;
+  perception?: RoverPerception | null;
+  sensorScan?: ForwardSensorScan | null;
   onPickGoalCell: (pt: Point) => void;
 }
 
@@ -29,6 +32,8 @@ export function MissionMinimap({
   cautionDeg,
   forbiddenDeg,
   showSlopeOverlay,
+  perception,
+  sensorScan,
   onPickGoalCell,
 }: MissionMinimapProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -112,7 +117,28 @@ export function MissionMinimap({
 
     const scale = cssSize / patchGrid.size;
 
-    // 1. A* Safe Route Path (cyan)
+    // 1. 30 m radius real-data risk map overlay around rover
+    if (perception?.riskMap30m) {
+      const { grid9x9Risk } = perception.riskMap30m;
+      const cellSpanPx = Math.max(2, (7.5 / patchGrid.cellMeters) * scale);
+      for (let gy = 0; gy < 9; gy++) {
+        for (let gx = 0; gx < 9; gx++) {
+          const risk = grid9x9Risk[gy * 9 + gx];
+          if (risk < 0.35) continue;
+          const offCellsX = ((gx - 4) * 7.5) / patchGrid.cellMeters;
+          const offCellsY = ((gy - 4) * 7.5) / patchGrid.cellMeters;
+          const px = (roverCell.gx + offCellsX + 0.5) * scale;
+          const py = (roverCell.gy + offCellsY + 0.5) * scale;
+          ctx.fillStyle =
+            risk >= 0.72
+              ? 'rgba(229, 83, 61, 0.45)'
+              : 'rgba(242, 165, 65, 0.32)';
+          ctx.fillRect(px - cellSpanPx / 2, py - cellSpanPx / 2, cellSpanPx, cellSpanPx);
+        }
+      }
+    }
+
+    // 2. A* Safe Route Path (cyan)
     if (agentPath.length > 1) {
       ctx.strokeStyle = '#5FD0C5';
       ctx.lineWidth = 2;
@@ -126,7 +152,7 @@ export function MissionMinimap({
       ctx.stroke();
     }
 
-    // 2. Driven Rover Trail (amber translucent)
+    // 3. Driven Rover Trail (amber translucent)
     if (trailCells.length > 1) {
       ctx.strokeStyle = 'rgba(242, 165, 65, 0.85)';
       ctx.lineWidth = 1.6;
@@ -140,7 +166,28 @@ export function MissionMinimap({
       ctx.stroke();
     }
 
-    // 3. Goal Pin
+    // 4. 15 m Forward Cone Detections (rocks, crater edges, steep slopes)
+    if (sensorScan && sensorScan.detections.length > 0) {
+      const half = (patchGrid.size - 1) / 2;
+      for (let i = 0; i < sensorScan.detections.length; i++) {
+        const det = sensorScan.detections[i];
+        const dx = half + det.eastM / patchGrid.cellMeters;
+        const dy = half - det.northM / patchGrid.cellMeters;
+        const px = (dx + 0.5) * scale;
+        const py = (dy + 0.5) * scale;
+        ctx.fillStyle =
+          det.kind === 'crater_edge'
+            ? '#D946EF'
+            : det.kind === 'rock'
+              ? '#F2A541'
+              : '#E5533D';
+        ctx.beginPath();
+        ctx.arc(px, py, det.severity === 'critical' ? 2.5 : 1.9, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // 5. Goal Pin
     if (goalCell) {
       const gx = (goalCell.x + 0.5) * scale;
       const gy = (goalCell.y + 0.5) * scale;
@@ -153,7 +200,7 @@ export function MissionMinimap({
       ctx.stroke();
     }
 
-    // 4. Rover Marker (/assets/rover.png facing UP -> rotate by -roverYawRad)
+    // 6. Rover Marker
     const rx = (roverCell.gx + 0.5) * scale;
     const ry = (roverCell.gy + 0.5) * scale;
     ctx.save();
@@ -180,12 +227,15 @@ export function MissionMinimap({
   }, [
     terrainBitmap,
     patchGrid.size,
+    patchGrid.cellMeters,
     roverCell,
     roverYawRad,
     goalCell,
     trailCells,
     agentPath,
     roverImg,
+    perception,
+    sensorScan,
   ]);
 
   const spanKm = ((patchGrid.size * patchGrid.cellMeters) / 1000).toFixed(1);
@@ -219,7 +269,7 @@ export function MissionMinimap({
         }}
         className="w-[116px] h-[116px] sm:w-[144px] sm:h-[144px] block border border-[#8C8A86]/25 cursor-crosshair"
       />
-      <div className="pt-1 flex items-center justify-between text-[9px] text-[#8C8A86]">
+      <div className="pt-1 flex items-center justify-between gap-1 text-[9px] text-[#8C8A86]">
         <span>დააწექით მიზნისთვის</span>
         <span className="font-mono text-[#5FD0C5]">● მიზანი</span>
       </div>

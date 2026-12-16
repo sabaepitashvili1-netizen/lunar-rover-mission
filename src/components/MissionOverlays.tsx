@@ -7,6 +7,8 @@ import {
   RotateCcw,
   Settings,
   SlidersHorizontal,
+  Volume2,
+  VolumeX,
   X,
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
@@ -21,6 +23,8 @@ interface MissionOverlaysProps {
   onChangeSettings: (next: AppSettings) => void;
   canRestartMission: boolean;
   onRestartMission: () => void;
+  audioEnabled?: boolean;
+  onToggleAudio?: () => void;
   onOpenSources: () => void;
   onDismissGuide: () => void;
 }
@@ -59,6 +63,8 @@ export function MissionOverlays({
   onChangeSettings,
   canRestartMission,
   onRestartMission,
+  audioEnabled = false,
+  onToggleAudio,
   onOpenSources,
   onDismissGuide,
 }: MissionOverlaysProps) {
@@ -238,6 +244,22 @@ export function MissionOverlays({
               <HelpCircle className="w-4 h-4" aria-hidden="true" />
               <span>გზამკვლევი (3 ნაბიჯი)</span>
             </button>
+
+            {onToggleAudio && (
+              <button
+                type="button"
+                onClick={onToggleAudio}
+                aria-pressed={audioEnabled}
+                className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 border border-[#8C8A86]/40 text-sm text-[#E8EEF5] hover:border-[#E8EEF5] rounded-sm cursor-pointer"
+              >
+                {audioEnabled ? (
+                  <Volume2 className="w-4 h-4 text-[#5FD0C5]" aria-hidden="true" />
+                ) : (
+                  <VolumeX className="w-4 h-4 text-[#8C8A86]" aria-hidden="true" />
+                )}
+                <span>{audioEnabled ? 'ფონური ხმა: ჩართული' : 'ფონური ხმა: გამორთული'}</span>
+              </button>
+            )}
 
             <button
               type="button"
