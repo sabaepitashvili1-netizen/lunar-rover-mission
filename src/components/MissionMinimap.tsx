@@ -1,0 +1,228 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import type { Point } from '../lib/astar.ts';
+import {
+  computeCellMaxSlopes,
+  computeHillshade,
+  type TerrainData,
+} from '../lib/terrain.ts';
+
+interface MissionMinimapProps {
+  patchGrid: TerrainData;
+  roverCell: { gx: number; gy: number };
+  roverYawRad: number;
+  goalCell: Point | null;
+  trailCells: ReadonlyArray<Point>;
+  agentPath: ReadonlyArray<Point>;
+  cautionDeg: number;
+  forbiddenDeg: number;
+  showSlopeOverlay: boolean;
+  onPickGoalCell: (pt: Point) => void;
+}
+
+export function MissionMinimap({
+  patchGrid,
+  roverCell,
+  roverYawRad,
+  goalCell,
+  trailCells,
+  agentPath,
+  cautionDeg,
+  forbiddenDeg,
+  showSlopeOverlay,
+  onPickGoalCell,
+}: MissionMinimapProps) {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [roverImg, setRoverImg] = useState<HTMLImageElement | null>(null);
+
+  useEffect(() => {
+    let alive = true;
+    const img = new Image();
+    img.onload = () => {
+      if (alive && img.naturalWidth > 0) setRoverImg(img);
+    };
+    img.onerror = () => {
+      console.warn('MissionMinimap: failed to load /assets/rover.png, using fallback arrow.');
+    };
+    img.src = '/assets/rover.png';
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  const terrainBitmap = useMemo(() => {
+    const shade = computeHillshade(patchGrid, 315, 18);
+    const slopes = computeCellMaxSlopes(patchGrid);
+    const size = patchGrid.size;
+    const off = document.createElement('canvas');
+    off.width = size;
+    off.height = size;
+    const ctx = off.getContext('2d');
+    if (ctx) {
+      const imgData = ctx.createImageData(size, size);
+      const d = imgData.data;
+      for (let i = 0; i < size * size; i++) {
+        const lum = shade[i];
+        const s = slopes[i];
+        let r = lum;
+        let g = lum;
+        let b = Math.min(255, Math.round(lum * 1.04));
+
+        if (showSlopeOverlay) {
+          if (s >= forbiddenDeg) {
+            r = Math.round(r * 0.42 + 229 * 0.58);
+            g = Math.round(g * 0.42 + 83 * 0.58);
+            b = Math.round(b * 0.42 + 61 * 0.58);
+          } else if (s >= cautionDeg) {
+            r = Math.round(r * 0.58 + 242 * 0.42);
+            g = Math.round(g * 0.58 + 165 * 0.42);
+            b = Math.round(b * 0.58 + 65 * 0.42);
+          }
+        }
+        const i4 = i * 4;
+        d[i4] = r;
+        d[i4 + 1] = g;
+        d[i4 + 2] = b;
+        d[i4 + 3] = 255;
+      }
+      ctx.putImageData(imgData, 0, 0);
+    }
+    return off;
+  }, [patchGrid, cautionDeg, forbiddenDeg, showSlopeOverlay]);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const cssSize = canvas.clientWidth || 144;
+    const targetPx = Math.round(cssSize * dpr);
+    if (canvas.width !== targetPx || canvas.height !== targetPx) {
+      canvas.width = targetPx;
+      canvas.height = targetPx;
+    }
+
+    ctx.save();
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, cssSize, cssSize);
+
+    ctx.imageSmoothingEnabled = true;
+    ctx.drawImage(terrainBitmap, 0, 0, cssSize, cssSize);
+
+    const scale = cssSize / patchGrid.size;
+
+    // 1. A* Safe Route Path (cyan)
+    if (agentPath.length > 1) {
+      ctx.strokeStyle = '#5FD0C5';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      for (let i = 0; i < agentPath.length; i++) {
+        const px = (agentPath[i].x + 0.5) * scale;
+        const py = (agentPath[i].y + 0.5) * scale;
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+      ctx.stroke();
+    }
+
+    // 2. Driven Rover Trail (amber translucent)
+    if (trailCells.length > 1) {
+      ctx.strokeStyle = 'rgba(242, 165, 65, 0.85)';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      for (let i = 0; i < trailCells.length; i++) {
+        const px = (trailCells[i].x + 0.5) * scale;
+        const py = (trailCells[i].y + 0.5) * scale;
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+      ctx.stroke();
+    }
+
+    // 3. Goal Pin
+    if (goalCell) {
+      const gx = (goalCell.x + 0.5) * scale;
+      const gy = (goalCell.y + 0.5) * scale;
+      ctx.fillStyle = '#5FD0C5';
+      ctx.strokeStyle = '#05070D';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(gx, gy, 4.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
+
+    // 4. Rover Marker (/assets/rover.png facing UP -> rotate by -roverYawRad)
+    const rx = (roverCell.gx + 0.5) * scale;
+    const ry = (roverCell.gy + 0.5) * scale;
+    ctx.save();
+    ctx.translate(rx, ry);
+    ctx.rotate(-roverYawRad);
+    if (roverImg) {
+      ctx.drawImage(roverImg, -9, -9, 18, 18);
+    } else {
+      ctx.fillStyle = '#F2A541';
+      ctx.strokeStyle = '#05070D';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(0, -7);
+      ctx.lineTo(5, 6);
+      ctx.lineTo(0, 3);
+      ctx.lineTo(-5, 6);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    ctx.restore();
+  }, [
+    terrainBitmap,
+    patchGrid.size,
+    roverCell,
+    roverYawRad,
+    goalCell,
+    trailCells,
+    agentPath,
+    roverImg,
+  ]);
+
+  const spanKm = ((patchGrid.size * patchGrid.cellMeters) / 1000).toFixed(1);
+
+  return (
+    <div className="bg-[#05070D]/90 border border-[#8C8A86]/35 p-1.5 select-none">
+      <div className="flex items-center justify-between gap-2 pb-1 text-[10px] text-[#8C8A86]">
+        <span className="text-[#E8EEF5] font-medium">მინი-რუკა</span>
+        <span className="font-mono tabular-nums">{spanKm} კმ</span>
+      </div>
+      <canvas
+        ref={canvasRef}
+        title="დააჭირეთ მიზნის შესაცვლელად"
+        onClick={(e) => {
+          const rect = e.currentTarget.getBoundingClientRect();
+          const nx = Math.max(
+            0,
+            Math.min(
+              patchGrid.size - 1,
+              Math.floor(((e.clientX - rect.left) / rect.width) * patchGrid.size)
+            )
+          );
+          const ny = Math.max(
+            0,
+            Math.min(
+              patchGrid.size - 1,
+              Math.floor(((e.clientY - rect.top) / rect.height) * patchGrid.size)
+            )
+          );
+          onPickGoalCell({ x: nx, y: ny });
+        }}
+        className="w-[116px] h-[116px] sm:w-[144px] sm:h-[144px] block border border-[#8C8A86]/25 cursor-crosshair"
+      />
+      <div className="pt-1 flex items-center justify-between text-[9px] text-[#8C8A86]">
+        <span>დააწექით მიზნისთვის</span>
+        <span className="font-mono text-[#5FD0C5]">● მიზანი</span>
+      </div>
+    </div>
+  );
+}

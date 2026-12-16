@@ -1,0 +1,12 @@
+{
+  "site": "Site01",
+  "product": "LRO LOLA 5 m/pix south pole site DEM (Barker et al. 2021)",
+  "source": "https://pgda.gsfc.nasa.gov/data/LOLA_5mpp/Site01/Site01_final_adj_5mpp_surf.tif",
+  "cellMeters": 5.0,
+  "size": 2048,
+  "heights": "heights.png: meters = (R*256+G)-32768 divided by 2",
+  "slope": "slope.png: degrees = value/4 (computed from heights)",
+  "minMeters": 436.43609619140625,
+  "maxMeters": 1959.4962158203125,
+  "interpolatedNote": "~90% of 5 m pixels are interpolated; median slope RMS error ~1.5-2.5 deg"
+}

@@ -1,0 +1,6 @@
+{
+  "name": "Lunar Rover Mission — მთვარის როვერის მისია",
+  "description": "მთვარის სამხრეთ პოლუსის რეალურ რელიეფზე როვერის უსაფრთხო ნავიგაციის სიმულაცია და A* მარშრუტის დაგეგმვა.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

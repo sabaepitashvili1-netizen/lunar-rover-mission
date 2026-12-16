@@ -1,0 +1,403 @@
+export interface Point {
+  x: number;
+  y: number;
+}
+
+export interface GridInput {
+  size: number;
+  cellMeters: number;
+  heights: ArrayLike<number>;
+}
+
+export interface AStarOptions {
+  start: Point;
+  goal: Point;
+  maxSlopeDeg: number;
+}
+
+export interface AStarResult {
+  found: boolean;
+  path: Point[];
+  explored: Point[];
+  exploredCount: number;
+  distanceMeters: number;
+  distanceKm: number;
+  steepestSlopeDeg: number;
+  totalCost: number;
+  stepSlopesDeg: number[];
+  reason?: string;
+}
+
+export interface StraightLineBaseline {
+  cells: Point[];
+  segmentCount: number;
+  unsafeSegments: number;
+  distanceMeters: number;
+  distanceKm: number;
+  steepestSlopeDeg: number;
+}
+
+const DIRS: ReadonlyArray<readonly [number, number]> = [
+  [-1, 0],
+  [1, 0],
+  [0, -1],
+  [0, 1],
+  [-1, -1],
+  [1, -1],
+  [-1, 1],
+  [1, 1],
+];
+
+class MinHeap {
+  private indices: number[] = [];
+  private priorities: number[] = [];
+
+  get length(): number {
+    return this.indices.length;
+  }
+
+  push(idx: number, priority: number): void {
+    this.indices.push(idx);
+    this.priorities.push(priority);
+    this.bubbleUp(this.indices.length - 1);
+  }
+
+  pop(): { idx: number; priority: number } | undefined {
+    if (this.indices.length === 0) return undefined;
+    const topIdx = this.indices[0];
+    const topPri = this.priorities[0];
+    const lastIdx = this.indices.pop()!;
+    const lastPri = this.priorities.pop()!;
+    if (this.indices.length > 0) {
+      this.indices[0] = lastIdx;
+      this.priorities[0] = lastPri;
+      this.sinkDown(0);
+    }
+    return { idx: topIdx, priority: topPri };
+  }
+
+  private bubbleUp(n: number): void {
+    const idx = this.indices[n];
+    const pri = this.priorities[n];
+    while (n > 0) {
+      const parentN = (n - 1) >> 1;
+      const parentPri = this.priorities[parentN];
+      if (pri >= parentPri) break;
+      this.indices[n] = this.indices[parentN];
+      this.priorities[n] = parentPri;
+      n = parentN;
+    }
+    this.indices[n] = idx;
+    this.priorities[n] = pri;
+  }
+
+  private sinkDown(n: number): void {
+    const len = this.indices.length;
+    const idx = this.indices[n];
+    const pri = this.priorities[n];
+    while (true) {
+      const leftN = (n << 1) + 1;
+      const rightN = leftN + 1;
+      let swapN = -1;
+      let swapPri = pri;
+
+      if (leftN < len && this.priorities[leftN] < swapPri) {
+        swapN = leftN;
+        swapPri = this.priorities[leftN];
+      }
+      if (rightN < len && this.priorities[rightN] < swapPri) {
+        swapN = rightN;
+      }
+      if (swapN === -1) break;
+
+      this.indices[n] = this.indices[swapN];
+      this.priorities[n] = this.priorities[swapN];
+      n = swapN;
+    }
+    this.indices[n] = idx;
+    this.priorities[n] = pri;
+  }
+}
+
+export function edgeSlopeDeg(
+  hFrom: number,
+  hTo: number,
+  dx: number,
+  dy: number,
+  cellMeters: number
+): number {
+  const horiz = Math.hypot(dx, dy) * cellMeters;
+  if (horiz <= 0) return 0;
+  return (Math.atan(Math.abs(hTo - hFrom) / horiz) * 180) / Math.PI;
+}
+
+function isInBounds(p: Point, size: number): boolean {
+  return (
+    Number.isInteger(p.x) &&
+    Number.isInteger(p.y) &&
+    p.x >= 0 &&
+    p.x < size &&
+    p.y >= 0 &&
+    p.y < size
+  );
+}
+
+/**
+ * Finds an optimal safe lunar rover route using A* across 8-connected cells.
+ * Cost per move = distance * (1 + 4 * (slope / maxSlopeDeg)^2).
+ * Edges with slope > maxSlopeDeg are forbidden.
+ * Heuristic = Euclidean horizontal distance in meters (admissible & consistent).
+ */
+export function findSafeRouteAStar(
+  grid: GridInput,
+  options: AStarOptions
+): AStarResult {
+  const { size, cellMeters, heights } = grid;
+  const { start, goal, maxSlopeDeg } = options;
+
+  if (!Number.isInteger(size) || size < 1 || heights.length !== size * size) {
+    return {
+      found: false,
+      path: [],
+      explored: [],
+      exploredCount: 0,
+      distanceMeters: 0,
+      distanceKm: 0,
+      steepestSlopeDeg: 0,
+      totalCost: 0,
+      stepSlopesDeg: [],
+      reason: 'რელიეფის ბადე არავალიდურია.',
+    };
+  }
+
+  if (!isInBounds(start, size) || !isInBounds(goal, size)) {
+    return {
+      found: false,
+      path: [],
+      explored: [],
+      exploredCount: 0,
+      distanceMeters: 0,
+      distanceKm: 0,
+      steepestSlopeDeg: 0,
+      totalCost: 0,
+      stepSlopesDeg: [],
+      reason: 'საწყისი ან საბოლოო წერტილი რუკის საზღვრებს გარეთაა.',
+    };
+  }
+
+  if (!Number.isFinite(maxSlopeDeg) || maxSlopeDeg < 0 || maxSlopeDeg >= 90) {
+    return {
+      found: false,
+      path: [],
+      explored: [],
+      exploredCount: 0,
+      distanceMeters: 0,
+      distanceKm: 0,
+      steepestSlopeDeg: 0,
+      totalCost: 0,
+      stepSlopesDeg: [],
+      reason: 'დასაშვები დახრილობის ზღვარი უნდა იყოს 0°-დან 89°-მდე.',
+    };
+  }
+
+  const startIdx = start.y * size + start.x;
+  const goalIdx = goal.y * size + goal.x;
+
+  if (startIdx === goalIdx) {
+    return {
+      found: true,
+      path: [{ x: start.x, y: start.y }],
+      explored: [{ x: start.x, y: start.y }],
+      exploredCount: 1,
+      distanceMeters: 0,
+      distanceKm: 0,
+      steepestSlopeDeg: 0,
+      totalCost: 0,
+      stepSlopesDeg: [],
+    };
+  }
+
+  const totalCells = size * size;
+  const gScore = new Float64Array(totalCells);
+  gScore.fill(Infinity);
+  const parent = new Int32Array(totalCells);
+  parent.fill(-1);
+  const closed = new Uint8Array(totalCells);
+
+  const open = new MinHeap();
+  gScore[startIdx] = 0;
+  const startH = Math.hypot(goal.x - start.x, goal.y - start.y) * cellMeters;
+  open.push(startIdx, startH);
+
+  const explored: Point[] = [];
+  const slopeEpsilon = 1e-9;
+
+  while (open.length > 0) {
+    const current = open.pop()!;
+    const cIdx = current.idx;
+
+    if (closed[cIdx]) continue;
+    closed[cIdx] = 1;
+
+    const cx = cIdx % size;
+    const cy = Math.floor(cIdx / size);
+    explored.push({ x: cx, y: cy });
+
+    if (cIdx === goalIdx) {
+      // Reconstruct path
+      const revPath: Point[] = [];
+      let cur = goalIdx;
+      while (cur !== -1) {
+        revPath.push({ x: cur % size, y: Math.floor(cur / size) });
+        cur = parent[cur];
+      }
+      revPath.reverse();
+
+      let distanceMeters = 0;
+      let steepestSlopeDeg = 0;
+      const stepSlopesDeg: number[] = [];
+
+      for (let i = 1; i < revPath.length; i++) {
+        const prev = revPath[i - 1];
+        const next = revPath[i];
+        const dx = next.x - prev.x;
+        const dy = next.y - prev.y;
+        const dist = Math.hypot(dx, dy) * cellMeters;
+        const hFrom = heights[prev.y * size + prev.x];
+        const hTo = heights[next.y * size + next.x];
+        const s = edgeSlopeDeg(hFrom, hTo, dx, dy, cellMeters);
+        distanceMeters += dist;
+        stepSlopesDeg.push(s);
+        if (s > steepestSlopeDeg) steepestSlopeDeg = s;
+      }
+
+      return {
+        found: true,
+        path: revPath,
+        explored,
+        exploredCount: explored.length,
+        distanceMeters,
+        distanceKm: distanceMeters / 1000,
+        steepestSlopeDeg,
+        totalCost: gScore[goalIdx],
+        stepSlopesDeg,
+      };
+    }
+
+    const hFrom = heights[cIdx];
+    const gCur = gScore[cIdx];
+
+    for (let d = 0; d < DIRS.length; d++) {
+      const dx = DIRS[d][0];
+      const dy = DIRS[d][1];
+      const nx = cx + dx;
+      const ny = cy + dy;
+
+      if (nx < 0 || nx >= size || ny < 0 || ny >= size) continue;
+      const nIdx = ny * size + nx;
+      if (closed[nIdx]) continue;
+
+      const horizDist = Math.hypot(dx, dy) * cellMeters;
+      const dh = Math.abs(heights[nIdx] - hFrom);
+      const slopeDeg = (Math.atan(dh / horizDist) * 180) / Math.PI;
+
+      if (slopeDeg > maxSlopeDeg + slopeEpsilon) {
+        continue;
+      }
+
+      const ratio = maxSlopeDeg === 0 ? 0 : slopeDeg / maxSlopeDeg;
+      const stepCost = horizDist * (1 + 4 * ratio * ratio);
+      const tentativeG = gCur + stepCost;
+
+      if (tentativeG < gScore[nIdx]) {
+        gScore[nIdx] = tentativeG;
+        parent[nIdx] = cIdx;
+        const h = Math.hypot(goal.x - nx, goal.y - ny) * cellMeters;
+        open.push(nIdx, tentativeG + h);
+      }
+    }
+  }
+
+  return {
+    found: false,
+    path: [],
+    explored,
+    exploredCount: explored.length,
+    distanceMeters: 0,
+    distanceKm: 0,
+    steepestSlopeDeg: 0,
+    totalCost: 0,
+    stepSlopesDeg: [],
+    reason: `დახრილობის ${maxSlopeDeg.toFixed(0)}° ზღვარში უსაფრთხო მარშრუტი ვერ მოიძებნა.`,
+  };
+}
+
+/**
+ * Computes an 8-connected Bresenham straight-line baseline between start and goal
+ * and counts how many segments exceed maxSlopeDeg.
+ */
+export function computeStraightLineBaseline(
+  grid: GridInput,
+  start: Point,
+  goal: Point,
+  maxSlopeDeg: number
+): StraightLineBaseline {
+  const { size, cellMeters, heights } = grid;
+  const cells: Point[] = [];
+
+  let x0 = start.x;
+  let y0 = start.y;
+  const x1 = goal.x;
+  const y1 = goal.y;
+
+  const dx = Math.abs(x1 - x0);
+  const dy = Math.abs(y1 - y0);
+  const sx = x0 < x1 ? 1 : -1;
+  const sy = y0 < y1 ? 1 : -1;
+  let err = dx - dy;
+
+  while (true) {
+    cells.push({ x: x0, y: y0 });
+    if (x0 === x1 && y0 === y1) break;
+    const e2 = 2 * err;
+    if (e2 > -dy) {
+      err -= dy;
+      x0 += sx;
+    }
+    if (e2 < dx) {
+      err += dx;
+      y0 += sy;
+    }
+  }
+
+  let unsafeSegments = 0;
+  let distanceMeters = 0;
+  let steepestSlopeDeg = 0;
+
+  for (let i = 1; i < cells.length; i++) {
+    const a = cells[i - 1];
+    const b = cells[i];
+    const stepDx = b.x - a.x;
+    const stepDy = b.y - a.y;
+    const dist = Math.hypot(stepDx, stepDy) * cellMeters;
+    const s = edgeSlopeDeg(
+      heights[a.y * size + a.x],
+      heights[b.y * size + b.x],
+      stepDx,
+      stepDy,
+      cellMeters
+    );
+    distanceMeters += dist;
+    if (s > steepestSlopeDeg) steepestSlopeDeg = s;
+    if (s > maxSlopeDeg + 1e-9) unsafeSegments++;
+  }
+
+  return {
+    cells,
+    segmentCount: Math.max(0, cells.length - 1),
+    unsafeSegments,
+    distanceMeters,
+    distanceKm: distanceMeters / 1000,
+    steepestSlopeDeg,
+  };
+}

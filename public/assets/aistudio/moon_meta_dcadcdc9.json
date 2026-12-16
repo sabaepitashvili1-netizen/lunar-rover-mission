@@ -1,0 +1,22 @@
+{
+  "product": "LRO LOLA LDEM_16 (16 px/deg)",
+  "source": "https://imbrium.mit.edu/DATA/LOLA_GDR/CYLINDRICAL/IMG/LDEM_16.IMG",
+  "radiusKm": 1737.4,
+  "minMeters": -8981.5,
+  "maxMeters": 10685.5,
+  "heightPng": {
+    "file": "moon_height.png",
+    "width": 4096,
+    "height": 2048,
+    "note": "0..255 maps linearly to minMeters..maxMeters"
+  },
+  "heightsBin": {
+    "file": "moon_heights.bin",
+    "type": "int16 little-endian, meters",
+    "width": 2880,
+    "height": 1440,
+    "centerLongitudeDeg": 0,
+    "rows": "north to south",
+    "cols": "west to east (-180..180)"
+  }
+}

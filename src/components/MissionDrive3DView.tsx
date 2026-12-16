@@ -1,0 +1,1733 @@
+import { useEffect, useRef, useState } from 'react';
+import * as THREE from 'three';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import type { Point } from '../lib/astar.ts';
+import { lunarAudio } from '../lib/audio.ts';
+import {
+  computeRoverPitchRollDeg,
+  eastNorthToLatLon,
+  isPointInSite5m,
+  isPointUsingIllustrativeDetail,
+  sampleMoonColorTint,
+  sampleRealDemHeightMeters,
+  sampleRealSlopeInfo,
+  sampleVisualSurfaceHeightMeters,
+  stepRover3DKinematics,
+  type Rover3DPose,
+  type SurfaceContext,
+} from '../lib/lunarTerrain3d.ts';
+import { createRegolithPbrMaps } from '../lib/regolithTextures.ts';
+import {
+  evaluateRockInteraction,
+  queryRocksInRadius,
+  type LunarRock,
+} from '../lib/rockField.ts';
+import {
+  buildProceduralLunarRover,
+  updateRoverSuspensionAndWheels,
+} from '../lib/roverModel3d.ts';
+import {
+  computeReactiveAgentStep,
+  patchCellToWorldMeters,
+  scanForwardSensor,
+  SENSOR_HALF_FOV_RAD,
+  SENSOR_RANGE_M,
+  type ForwardSensorScan,
+} from '../lib/roverSensing.ts';
+import type { GraphicsQuality } from '../lib/settings.ts';
+import type { TerrainData } from '../lib/terrain.ts';
+import type { JoystickAxis } from './TouchJoystick.tsx';
+
+export type CameraMode = 'chase' | 'cockpit' | 'overhead';
+
+export interface LiveTelemetry3D {
+  eastM: number;
+  northM: number;
+  latDeg: number;
+  lonDeg: number;
+  elevationMeters: number;
+  slopeDeg: number;
+  pitchDeg: number;
+  rollDeg: number;
+  speedMps: number;
+  yawRad: number;
+  distanceKm: number;
+  illustrativeDetail: boolean;
+  inSite5m: boolean;
+  isBlocked: boolean;
+}
+
+export interface AgentProgressReport {
+  active: boolean;
+  completed: boolean;
+  globalDistanceKm: number;
+  actualDistanceKm: number;
+  localDetours: number;
+  localDetourMeters: number;
+  collisions: number;
+  detourActive: boolean;
+}
+
+interface MissionDrive3DViewProps {
+  surfaceContext: SurfaceContext;
+  patchGrid: TerrainData;
+  goalCell: Point | null;
+  agentPath: ReadonlyArray<Point>;
+  cameraMode: CameraMode;
+  showSlopeOverlay: boolean;
+  illustrativeDetailEnabled: boolean;
+  rockAbundance: number;
+  autoAgentActive: boolean;
+  cautionDeg: number;
+  forbiddenDeg: number;
+  sunAngleDeg: number;
+  earthshineEnabled: boolean;
+  quality: GraphicsQuality;
+  sensitivity: number;
+  paused: boolean;
+  recoverSignal: number;
+  restartSignal: number;
+  collisionFlashAt: number;
+  touchJoystickRef: { current: JoystickAxis };
+  onTelemetry: (t: LiveTelemetry3D) => void;
+  onSensorUpdate: (scan: ForwardSensorScan) => void;
+  onAgentStateChange: (report: AgentProgressReport) => void;
+  onCollision: (
+    slopeDeg: number,
+    reason?: 'slope' | 'rock',
+    rockHeightM?: number
+  ) => void;
+  onTrailSample: (
+    eastM: number,
+    northM: number,
+    slopeDeg: number,
+    elevMeters: number
+  ) => void;
+  onGoalReached: () => void;
+}
+
+const CHUNK_SIZE_M = 480;
+const CHUNK_SEGMENTS = 46;
+const OUTER_SKIRT_SIZE_M = 3400;
+const OUTER_SKIRT_SEGMENTS = 60;
+const DUST_COUNT = 160;
+const MAX_NEAR_ROCKS = 260;
+const MAX_FAR_ROCKS = 420;
+const MAX_TRACK_MARKS = 1200;
+const MAX_SENSOR_PINS = 18;
+
+const _planeX = new THREE.Vector3();
+const _planeY = new THREE.Vector3();
+const _planeZ = new THREE.Vector3();
+const _rotMat = new THREE.Matrix4();
+const _camGoal = new THREE.Vector3();
+const _lookGoal = new THREE.Vector3();
+const _cockpitWorldPos = new THREE.Vector3();
+const _cockpitLookWorld = new THREE.Vector3();
+const _fwdLocal = new THREE.Vector3(0, 0, -1);
+const _trackDummy = new THREE.Object3D();
+const _rockDummy = new THREE.Object3D();
+const _rockColor = new THREE.Color();
+const _pinDummy = new THREE.Object3D();
+const _pinColor = new THREE.Color();
+const _normalTexScale = new THREE.Vector2(1.15, 1.15);
+const _zeroNormalScale = new THREE.Vector2(0, 0);
+
+function detectSoftwareWebGL(): boolean {
+  try {
+    const gl = document.createElement('canvas').getContext('webgl2');
+    if (!gl) return true;
+    const ext = gl.getExtension('WEBGL_debug_renderer_info');
+    const param = ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER;
+    const gpu = String(gl.getParameter(param));
+    gl.getExtension('WEBGL_lose_context')?.loseContext();
+    return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
+  } catch {
+    return true;
+  }
+}
+
+function createSensorConeGeometry(rangeM: number, halfFovRad: number): THREE.BufferGeometry {
+  const segs = 24;
+  const positions: number[] = [];
+  for (let i = 0; i < segs; i++) {
+    const a0 = -halfFovRad + (i / segs) * (halfFovRad * 2);
+    const a1 = -halfFovRad + ((i + 1) / segs) * (halfFovRad * 2);
+    // Rover forward is -Z, right is +X, left is -X
+    positions.push(0, 0, 0);
+    positions.push(-Math.sin(a0) * rangeM, 0, -Math.cos(a0) * rangeM);
+    positions.push(-Math.sin(a1) * rangeM, 0, -Math.cos(a1) * rangeM);
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.computeVertexNormals();
+  return geo;
+}
+
+function buildBoulderGeometry(detail: number): THREE.BufferGeometry {
+  const geo = new THREE.IcosahedronGeometry(0.92, detail);
+  const pos = geo.attributes.position as THREE.BufferAttribute;
+  for (let i = 0; i < pos.count; i++) {
+    const vx = pos.getX(i);
+    const vy = pos.getY(i);
+    const vz = pos.getZ(i);
+    const facet =
+      0.78 +
+      0.22 * Math.sin(vx * 4.7 + vy * 3.1) * Math.cos(vz * 4.3 - vx * 2.3) +
+      0.14 * Math.abs(Math.cos(vy * 5.9 + vz * 2.7));
+    // Anchor bottom slightly flattened so rocks sit naturally in lunar regolith
+    const yStretch = vy < 0 ? vy * 0.65 : vy * 0.95;
+    pos.setXYZ(i, vx * facet, yStretch * facet, vz * facet);
+  }
+  geo.computeVertexNormals();
+  return geo;
+}
+
+function computePathDistanceKm(
+  patchGrid: TerrainData,
+  path: ReadonlyArray<Point>
+): number {
+  if (path.length < 2) return 0;
+  let totalM = 0;
+  for (let i = 1; i < path.length; i++) {
+    const a = patchCellToWorldMeters(patchGrid, path[i - 1]);
+    const b = patchCellToWorldMeters(patchGrid, path[i]);
+    totalM += Math.hypot(b.eastM - a.eastM, b.northM - a.northM);
+  }
+  return totalM / 1000;
+}
+
+export function MissionDrive3DView({
+  surfaceContext,
+  patchGrid,
+  goalCell,
+  agentPath,
+  cameraMode,
+  showSlopeOverlay,
+  illustrativeDetailEnabled,
+  rockAbundance,
+  autoAgentActive,
+  cautionDeg,
+  forbiddenDeg,
+  sunAngleDeg,
+  earthshineEnabled,
+  quality,
+  sensitivity,
+  paused,
+  recoverSignal,
+  restartSignal,
+  collisionFlashAt,
+  touchJoystickRef,
+  onTelemetry,
+  onSensorUpdate,
+  onAgentStateChange,
+  onCollision,
+  onTrailSample,
+  onGoalReached,
+}: MissionDrive3DViewProps) {
+  const mountRef = useRef<HTMLDivElement | null>(null);
+
+  const propsRef = useRef({
+    surfaceContext,
+    patchGrid,
+    goalCell,
+    agentPath,
+    cameraMode,
+    showSlopeOverlay,
+    illustrativeDetailEnabled,
+    rockAbundance,
+    autoAgentActive,
+    cautionDeg,
+    forbiddenDeg,
+    sunAngleDeg,
+    earthshineEnabled,
+    quality,
+    sensitivity,
+    paused,
+  });
+  propsRef.current = {
+    surfaceContext,
+    patchGrid,
+    goalCell,
+    agentPath,
+    cameraMode,
+    showSlopeOverlay,
+    illustrativeDetailEnabled,
+    rockAbundance,
+    autoAgentActive,
+    cautionDeg,
+    forbiddenDeg,
+    sunAngleDeg,
+    earthshineEnabled,
+    quality,
+    sensitivity,
+    paused,
+  };
+
+  const callbacksRef = useRef({
+    onTelemetry,
+    onSensorUpdate,
+    onAgentStateChange,
+    onCollision,
+    onTrailSample,
+    onGoalReached,
+  });
+  callbacksRef.current = {
+    onTelemetry,
+    onSensorUpdate,
+    onAgentStateChange,
+    onCollision,
+    onTrailSample,
+    onGoalReached,
+  };
+
+  const recoverFnRef = useRef<(() => void) | null>(null);
+  const restartFnRef = useRef<(() => void) | null>(null);
+  const rebuildRouteFnRef = useRef<(() => void) | null>(null);
+  const refreshSurfaceFnRef = useRef<(() => void) | null>(null);
+  const startAgentFnRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    if (recoverSignal > 0) recoverFnRef.current?.();
+  }, [recoverSignal]);
+
+  useEffect(() => {
+    if (restartSignal > 0) restartFnRef.current?.();
+  }, [restartSignal]);
+
+  const [showRedFlash, setShowRedFlash] = useState(false);
+
+  useEffect(() => {
+    if (collisionFlashAt <= 0) {
+      setShowRedFlash(false);
+      return;
+    }
+    setShowRedFlash(true);
+    const timer = window.setTimeout(() => setShowRedFlash(false), 900);
+    return () => window.clearTimeout(timer);
+  }, [collisionFlashAt]);
+
+  useEffect(() => {
+    rebuildRouteFnRef.current?.();
+  }, [goalCell, agentPath, patchGrid]);
+
+  useEffect(() => {
+    refreshSurfaceFnRef.current?.();
+  }, [illustrativeDetailEnabled, rockAbundance]);
+
+  useEffect(() => {
+    if (autoAgentActive) {
+      startAgentFnRef.current?.();
+    }
+  }, [autoAgentActive]);
+
+  useEffect(() => {
+    const mount = mountRef.current;
+    if (!mount) return;
+
+    let disposed = false;
+    let frameId = 0;
+    let timeoutId = 0;
+    const isSoftwareGl = detectSoftwareWebGL();
+    const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+    let renderer: THREE.WebGLRenderer;
+    try {
+      renderer = new THREE.WebGLRenderer({
+        antialias: !isSoftwareGl,
+        powerPreference: 'high-performance',
+      });
+    } catch {
+      return;
+    }
+
+    const qInit = propsRef.current.quality;
+    const initDpr =
+      isSoftwareGl || qInit === 'low'
+        ? 1
+        : qInit === 'medium'
+          ? Math.min(window.devicePixelRatio || 1, 1.35)
+          : Math.min(window.devicePixelRatio || 1, 2);
+
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.04;
+    renderer.shadowMap.enabled = qInit !== 'low';
+    renderer.shadowMap.type = THREE.PCFShadowMap;
+    renderer.setPixelRatio(initDpr);
+    renderer.setSize(
+      mount.clientWidth || window.innerWidth,
+      mount.clientHeight || window.innerHeight
+    );
+    renderer.setClearColor(0x020308, 1);
+
+    mount.innerHTML = '';
+    mount.appendChild(renderer.domElement);
+
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x020308);
+    scene.fog = new THREE.FogExp2(0x020308, 0.00042);
+
+    const pmrem = new THREE.PMREMGenerator(renderer);
+    const roomEnv = new RoomEnvironment();
+    const envTarget = pmrem.fromScene(roomEnv, 0.04);
+    scene.environment = envTarget.texture;
+    scene.environmentIntensity = 0.24;
+    roomEnv.dispose();
+    pmrem.dispose();
+
+    const w = mount.clientWidth || window.innerWidth;
+    const h = mount.clientHeight || window.innerHeight;
+    const camera = new THREE.PerspectiveCamera(54, w / h, 0.15, 4200);
+
+    // Single strong directional sun (long hard shadows at low angle) + subtle Earthshine
+    const sunLight = new THREE.DirectionalLight(0xfff6e8, 3.7);
+    sunLight.castShadow = true;
+    sunLight.shadow.mapSize.set(isSoftwareGl ? 1024 : 2048, isSoftwareGl ? 1024 : 2048);
+    sunLight.shadow.camera.near = 20;
+    sunLight.shadow.camera.far = 420;
+    const shadowHalf = 65;
+    sunLight.shadow.camera.left = -shadowHalf;
+    sunLight.shadow.camera.right = shadowHalf;
+    sunLight.shadow.camera.top = shadowHalf;
+    sunLight.shadow.camera.bottom = -shadowHalf;
+    sunLight.shadow.bias = -0.0005;
+    sunLight.shadow.normalBias = 0.08;
+    scene.add(sunLight);
+    scene.add(sunLight.target);
+
+    const ambientLight = new THREE.AmbientLight(0xb8c8de, 0.04);
+    scene.add(ambientLight);
+
+    const earthshineLight = new THREE.DirectionalLight(0x6494e6, 0.35);
+    earthshineLight.position.set(-140, 220, -180);
+    earthshineLight.visible =
+      propsRef.current.earthshineEnabled && propsRef.current.illustrativeDetailEnabled;
+    scene.add(earthshineLight);
+    scene.add(earthshineLight.target);
+
+    // Starfield (hidden when illustrativeDetailEnabled is off)
+    const starCount = 2400;
+    const starPositions = new Float32Array(starCount * 3);
+    for (let i = 0; i < starCount; i++) {
+      const theta = Math.random() * Math.PI * 2;
+      const phi = Math.acos(Math.random());
+      const r = 1800 + Math.random() * 900;
+      starPositions[i * 3] = r * Math.sin(phi) * Math.cos(theta);
+      starPositions[i * 3 + 1] = r * Math.cos(phi) - 120;
+      starPositions[i * 3 + 2] = r * Math.sin(phi) * Math.sin(theta);
+    }
+    const starGeo = new THREE.BufferGeometry();
+    starGeo.setAttribute('position', new THREE.BufferAttribute(starPositions, 3));
+    const starMat = new THREE.PointsMaterial({
+      color: 0xeaf2ff,
+      size: 3.4,
+      sizeAttenuation: true,
+      transparent: true,
+      opacity: 0.78,
+      fog: false,
+    });
+    const stars = new THREE.Points(starGeo, starMat);
+    stars.visible = propsRef.current.illustrativeDetailEnabled;
+    scene.add(stars);
+
+    // Multi-scale PBR regolith textures + tire tread map
+    const maxAniso = renderer.capabilities.getMaxAnisotropy();
+    const regolithPbr = createRegolithPbrMaps(maxAniso);
+
+    const shaderUniforms = {
+      uSlopeOverlay: { value: propsRef.current.showSlopeOverlay ? 1.0 : 0.0 },
+      uCautionDeg: { value: propsRef.current.cautionDeg },
+      uForbiddenDeg: { value: propsRef.current.forbiddenDeg },
+      uIllustrativeDetail: {
+        value: propsRef.current.illustrativeDetailEnabled ? 1.0 : 0.0,
+      },
+      uDetailTex: { value: regolithPbr.albedoMap },
+    };
+
+    const terrainMat = new THREE.MeshStandardMaterial({
+      vertexColors: true,
+      map: regolithPbr.albedoMap,
+      normalMap: regolithPbr.normalMap,
+      normalScale: propsRef.current.illustrativeDetailEnabled
+        ? _normalTexScale
+        : _zeroNormalScale,
+      roughnessMap: regolithPbr.roughnessMap,
+      roughness: 0.95,
+      metalness: 0.0,
+    });
+
+    terrainMat.onBeforeCompile = (shader) => {
+      shader.uniforms.uSlopeOverlay = shaderUniforms.uSlopeOverlay;
+      shader.uniforms.uCautionDeg = shaderUniforms.uCautionDeg;
+      shader.uniforms.uForbiddenDeg = shaderUniforms.uForbiddenDeg;
+      shader.uniforms.uIllustrativeDetail = shaderUniforms.uIllustrativeDetail;
+      shader.uniforms.uDetailTex = shaderUniforms.uDetailTex;
+
+      shader.vertexShader = shader.vertexShader
+        .replace(
+          '#include <common>',
+          `#include <common>
+           attribute float aRealSlope;
+           varying float vRealSlope;
+           varying vec2 vWorldXZ;`
+        )
+        .replace(
+          '#include <begin_vertex>',
+          `#include <begin_vertex>
+           vRealSlope = aRealSlope;
+           vec4 lunarWp = modelMatrix * vec4(transformed, 1.0);
+           vWorldXZ = lunarWp.xz;`
+        );
+
+      shader.fragmentShader = shader.fragmentShader
+        .replace(
+          '#include <common>',
+          `#include <common>
+           uniform float uSlopeOverlay;
+           uniform float uCautionDeg;
+           uniform float uForbiddenDeg;
+           uniform float uIllustrativeDetail;
+           uniform sampler2D uDetailTex;
+           varying float vRealSlope;
+           varying vec2 vWorldXZ;`
+        )
+        .replace(
+          '#include <map_fragment>',
+          `#ifdef USE_MAP
+             if (uIllustrativeDetail > 0.5) {
+               vec3 regCoarse = texture2D(map, vWorldXZ * 0.055).rgb;
+               vec3 regFine = texture2D(uDetailTex, vWorldXZ * 0.34).rgb;
+               diffuseColor.rgb *= mix(regCoarse, regFine, 0.42);
+             }
+           #endif`
+        )
+        .replace(
+          '#include <color_fragment>',
+          `#include <color_fragment>
+           if (uSlopeOverlay > 0.5) {
+             vec3 slopeTint = vec3(0.22, 0.74, 0.56);
+             float mixRatio = 0.22;
+             if (vRealSlope >= uForbiddenDeg) {
+               float stripe = step(0.52, fract((vWorldXZ.x + vWorldXZ.y) * 0.22));
+               slopeTint = mix(vec3(0.90, 0.23, 0.16), vec3(0.42, 0.07, 0.05), stripe * 0.62);
+               mixRatio = 0.64;
+             } else if (vRealSlope >= uCautionDeg) {
+               slopeTint = vec3(0.95, 0.65, 0.25);
+               mixRatio = 0.44;
+             }
+             diffuseColor.rgb = mix(diffuseColor.rgb, slopeTint, mixRatio);
+           }`
+        );
+    };
+
+    // Build sliding 3x3 high-res terrain chunks around rover + outer horizon skirt
+    interface TerrainChunk {
+      key: string;
+      cx: number;
+      cz: number;
+      mesh: THREE.Mesh;
+      geo: THREE.PlaneGeometry;
+    }
+
+    const buildGridGeometry = (
+      sizeMeters: number,
+      segments: number
+    ): THREE.PlaneGeometry => {
+      const geo = new THREE.PlaneGeometry(sizeMeters, sizeMeters, segments, segments);
+      geo.rotateX(-Math.PI / 2);
+      const vCount = geo.attributes.position.count;
+      geo.setAttribute('color', new THREE.BufferAttribute(new Float32Array(vCount * 3), 3));
+      geo.setAttribute('aRealSlope', new THREE.BufferAttribute(new Float32Array(vCount), 1));
+      return geo;
+    };
+
+    const getEffectiveSurfaceCtx = (): SurfaceContext => ({
+      ...propsRef.current.surfaceContext,
+      illustrativeDetailEnabled: propsRef.current.illustrativeDetailEnabled,
+    });
+
+    const populateChunkGeometry = (
+      geo: THREE.PlaneGeometry,
+      originEastM: number,
+      originNorthM: number
+    ) => {
+      const ctx = getEffectiveSurfaceCtx();
+      const posAttr = geo.attributes.position as THREE.BufferAttribute;
+      const normAttr = geo.attributes.normal as THREE.BufferAttribute;
+      const colAttr = geo.attributes.color as THREE.BufferAttribute;
+      const slopeAttr = geo.attributes.aRealSlope as THREE.BufferAttribute;
+      const uvAttr = geo.attributes.uv as THREE.BufferAttribute;
+      const eps = 2.0;
+
+      for (let i = 0; i < posAttr.count; i++) {
+        const lx = posAttr.getX(i);
+        const lz = posAttr.getZ(i);
+        const eastM = originEastM + lx;
+        const northM = originNorthM - lz;
+
+        const hCenter = sampleVisualSurfaceHeightMeters(ctx, eastM, northM);
+        const hE = sampleVisualSurfaceHeightMeters(ctx, eastM + eps, northM);
+        const hW = sampleVisualSurfaceHeightMeters(ctx, eastM - eps, northM);
+        const hN = sampleVisualSurfaceHeightMeters(ctx, eastM, northM + eps);
+        const hS = sampleVisualSurfaceHeightMeters(ctx, eastM, northM - eps);
+
+        posAttr.setY(i, hCenter);
+
+        const dhDx = (hE - hW) / (2 * eps);
+        const dhDz = (hS - hN) / (2 * eps);
+        const nx = -dhDx;
+        const ny = 1.0;
+        const nz = -dhDz;
+        const inv = 1 / Math.hypot(nx, ny, nz);
+        normAttr.setXYZ(i, nx * inv, ny * inv, nz * inv);
+
+        uvAttr.setXY(i, eastM * 0.055, northM * 0.055);
+
+        const tint = sampleMoonColorTint(ctx, eastM, northM);
+        colAttr.setXYZ(i, tint[0], tint[1], tint[2]);
+
+        const realSlope = sampleRealSlopeInfo(ctx, eastM, northM);
+        slopeAttr.setX(i, realSlope.slopeDeg);
+      }
+
+      posAttr.needsUpdate = true;
+      normAttr.needsUpdate = true;
+      uvAttr.needsUpdate = true;
+      colAttr.needsUpdate = true;
+      slopeAttr.needsUpdate = true;
+      geo.computeBoundingSphere();
+    };
+
+    const skirtGeo = buildGridGeometry(OUTER_SKIRT_SIZE_M, OUTER_SKIRT_SEGMENTS);
+    const skirtMesh = new THREE.Mesh(skirtGeo, terrainMat);
+    skirtMesh.receiveShadow = true;
+    scene.add(skirtMesh);
+
+    const chunks: TerrainChunk[] = [];
+    for (let i = 0; i < 9; i++) {
+      const geo = buildGridGeometry(CHUNK_SIZE_M, CHUNK_SEGMENTS);
+      const mesh = new THREE.Mesh(geo, terrainMat);
+      mesh.receiveShadow = true;
+      mesh.castShadow = true;
+      scene.add(mesh);
+      chunks.push({ key: '', cx: 999999, cz: 999999, mesh, geo });
+    }
+
+    // Statistical Rock Field: Dual-LOD InstancedMeshes (Near detailed boulders <= 55m, Far low-poly 55..175m)
+    const rockNearGeo = buildBoulderGeometry(2);
+    const rockFarGeo = buildBoulderGeometry(0);
+    const rockMat = new THREE.MeshStandardMaterial({
+      color: 0x86888d,
+      roughnessMap: regolithPbr.roughnessMap,
+      roughness: 0.93,
+      metalness: 0.03,
+    });
+    const rockNearInstances = new THREE.InstancedMesh(rockNearGeo, rockMat, MAX_NEAR_ROCKS);
+    rockNearInstances.castShadow = true;
+    rockNearInstances.receiveShadow = true;
+    rockNearInstances.frustumCulled = false;
+    rockNearInstances.setColorAt(0, _rockColor.setRGB(0.85, 0.85, 0.86));
+    scene.add(rockNearInstances);
+
+    const rockFarInstances = new THREE.InstancedMesh(rockFarGeo, rockMat, MAX_FAR_ROCKS);
+    rockFarInstances.castShadow = false;
+    rockFarInstances.receiveShadow = true;
+    rockFarInstances.frustumCulled = false;
+    rockFarInstances.setColorAt(0, _rockColor.setRGB(0.85, 0.85, 0.86));
+    scene.add(rockFarInstances);
+
+    let activeRocks: LunarRock[] = [];
+    const updateStatisticalRocks = (centerEastM: number, centerNorthM: number) => {
+      const p = propsRef.current;
+      if (!p.illustrativeDetailEnabled || p.rockAbundance <= 0.01) {
+        activeRocks = [];
+        rockNearInstances.count = 0;
+        rockFarInstances.count = 0;
+        rockNearInstances.visible = false;
+        rockFarInstances.visible = false;
+        return;
+      }
+
+      const ctx = getEffectiveSurfaceCtx();
+      activeRocks = queryRocksInRadius(
+        ctx,
+        centerEastM,
+        centerNorthM,
+        175,
+        p.rockAbundance
+      );
+
+      let nearIdx = 0;
+      let farIdx = 0;
+      for (let i = 0; i < activeRocks.length; i++) {
+        const rock = activeRocks[i];
+        const dist = Math.hypot(rock.eastM - centerEastM, rock.northM - centerNorthM);
+
+        _rockDummy.position.set(
+          rock.eastM,
+          rock.groundY + rock.heightM * 0.24,
+          -rock.northM
+        );
+        _rockDummy.rotation.set(rock.tiltX, rock.rotY, rock.tiltZ);
+        _rockDummy.scale.set(rock.radiusXZ, rock.heightM * 0.62, rock.radiusXZ * 0.94);
+        _rockDummy.updateMatrix();
+        _rockColor.setRGB(rock.shade, rock.shade, rock.shade * 1.02);
+
+        if (dist <= 55 && nearIdx < MAX_NEAR_ROCKS) {
+          rockNearInstances.setMatrixAt(nearIdx, _rockDummy.matrix);
+          rockNearInstances.setColorAt(nearIdx, _rockColor);
+          nearIdx++;
+        } else if (farIdx < MAX_FAR_ROCKS) {
+          rockFarInstances.setMatrixAt(farIdx, _rockDummy.matrix);
+          rockFarInstances.setColorAt(farIdx, _rockColor);
+          farIdx++;
+        }
+      }
+
+      rockNearInstances.count = nearIdx;
+      rockFarInstances.count = farIdx;
+      rockNearInstances.visible = nearIdx > 0;
+      rockFarInstances.visible = farIdx > 0;
+      rockNearInstances.instanceMatrix.needsUpdate = true;
+      rockFarInstances.instanceMatrix.needsUpdate = true;
+      if (rockNearInstances.instanceColor) rockNearInstances.instanceColor.needsUpdate = true;
+      if (rockFarInstances.instanceColor) rockFarInstances.instanceColor.needsUpdate = true;
+    };
+
+    // Persistent Wheel Tracks (InstancedMesh behind rear wheels)
+    const trackGeo = new THREE.PlaneGeometry(0.42, 0.96);
+    trackGeo.rotateX(-Math.PI / 2);
+    const trackMat = new THREE.MeshBasicMaterial({
+      map: regolithPbr.trackMarkMap,
+      transparent: true,
+      opacity: 0.78,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+    });
+    const tracksMesh = new THREE.InstancedMesh(trackGeo, trackMat, MAX_TRACK_MARKS);
+    tracksMesh.frustumCulled = false;
+    tracksMesh.count = 0;
+    scene.add(tracksMesh);
+    let trackCount = 0;
+    let trackCursor = 0;
+    let lastTrackEast = 0;
+    let lastTrackNorth = 0;
+
+    const stampWheelTrackPair = (
+      ctx: SurfaceContext,
+      poseNow: Rover3DPose,
+      roverQuat: THREE.Quaternion,
+      rightE: number,
+      rightN: number
+    ) => {
+      for (const sideX of [-1.02, 1.02]) {
+        const wE = poseNow.eastM + rightE * sideX;
+        const wN = poseNow.northM + rightN * sideX;
+        const wY = sampleVisualSurfaceHeightMeters(ctx, wE, wN) + 0.04;
+        _trackDummy.position.set(wE, wY, -wN);
+        _trackDummy.quaternion.copy(roverQuat);
+        _trackDummy.scale.set(1, 1, 1);
+        _trackDummy.updateMatrix();
+        tracksMesh.setMatrixAt(trackCursor, _trackDummy.matrix);
+        trackCursor = (trackCursor + 1) % MAX_TRACK_MARKS;
+        if (trackCount < MAX_TRACK_MARKS) trackCount++;
+      }
+      tracksMesh.count = trackCount;
+      tracksMesh.instanceMatrix.needsUpdate = true;
+    };
+
+    // Procedural 3D Rover
+    const roverRig = buildProceduralLunarRover();
+    scene.add(roverRig.root);
+
+    // 15 m Forward Hazard Sensor Cone attached to Rover + Hazard Pin Markers
+    const sensorConeGeo = createSensorConeGeometry(SENSOR_RANGE_M, SENSOR_HALF_FOV_RAD);
+    const sensorConeMat = new THREE.MeshBasicMaterial({
+      color: 0x5fd0c5,
+      transparent: true,
+      opacity: 0.14,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    const sensorConeMesh = new THREE.Mesh(sensorConeGeo, sensorConeMat);
+    sensorConeMesh.position.set(0, 0.34, -0.8);
+    roverRig.root.add(sensorConeMesh);
+
+    const sensorPinGeo = new THREE.RingGeometry(0.42, 0.62, 16);
+    sensorPinGeo.rotateX(-Math.PI / 2);
+    const sensorPinMat = new THREE.MeshBasicMaterial({
+      color: 0xffffff,
+      side: THREE.DoubleSide,
+      transparent: true,
+      opacity: 0.92,
+      depthWrite: false,
+    });
+    const sensorPinInstances = new THREE.InstancedMesh(
+      sensorPinGeo,
+      sensorPinMat,
+      MAX_SENSOR_PINS
+    );
+    sensorPinInstances.frustumCulled = false;
+    sensorPinInstances.count = 0;
+    sensorPinInstances.setColorAt(0, _pinColor.setHex(0xf2a541));
+    scene.add(sensorPinInstances);
+
+    // Dust particle system trailing rear wheels
+    const dustPositions = new Float32Array(DUST_COUNT * 3);
+    const dustVel = new Float32Array(DUST_COUNT * 3);
+    const dustLife = new Float32Array(DUST_COUNT);
+    for (let i = 0; i < DUST_COUNT; i++) {
+      dustLife[i] = 0;
+      dustPositions[i * 3 + 1] = -99999;
+    }
+    const dustGeo = new THREE.BufferGeometry();
+    dustGeo.setAttribute('position', new THREE.BufferAttribute(dustPositions, 3));
+    const dustMat = new THREE.PointsMaterial({
+      color: 0xbcbab4,
+      size: 0.44,
+      transparent: true,
+      opacity: 0.48,
+      depthWrite: false,
+    });
+    const dustPoints = new THREE.Points(dustGeo, dustMat);
+    dustPoints.frustumCulled = false;
+    scene.add(dustPoints);
+    let dustCursor = 0;
+
+    // A* cyan ground ribbon + 3D Goal Beacon
+    const routeMat = new THREE.MeshBasicMaterial({
+      color: 0x5fd0c5,
+      transparent: true,
+      opacity: 0.88,
+      side: THREE.DoubleSide,
+    });
+    let routeGeo: THREE.BufferGeometry | null = null;
+    const routeMesh = new THREE.Mesh(new THREE.BufferGeometry(), routeMat);
+    routeMesh.visible = false;
+    scene.add(routeMesh);
+
+    const beaconGroup = new THREE.Group();
+    beaconGroup.visible = false;
+    const beaconRingGeo = new THREE.RingGeometry(2.6, 3.4, 32);
+    beaconRingGeo.rotateX(-Math.PI / 2);
+    const beaconRingMat = new THREE.MeshBasicMaterial({
+      color: 0x5fd0c5,
+      side: THREE.DoubleSide,
+      transparent: true,
+      opacity: 0.9,
+    });
+    beaconGroup.add(new THREE.Mesh(beaconRingGeo, beaconRingMat));
+
+    const beaconBeamGeo = new THREE.CylinderGeometry(0.45, 0.9, 60, 16, 1, true);
+    const beaconBeamMat = new THREE.MeshBasicMaterial({
+      color: 0x5fd0c5,
+      transparent: true,
+      opacity: 0.24,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    const beaconBeam = new THREE.Mesh(beaconBeamGeo, beaconBeamMat);
+    beaconBeam.position.y = 30;
+    beaconGroup.add(beaconBeam);
+    scene.add(beaconGroup);
+
+    let goalNotified = false;
+    let prevGoalKey = '';
+
+    const rebuildRouteAndGoal = () => {
+      const { patchGrid: pg, goalCell: gc, agentPath: ap } = propsRef.current;
+      const ctx = getEffectiveSurfaceCtx();
+
+      const nextGoalKey = gc ? `${gc.x},${gc.y}` : '';
+      if (nextGoalKey !== prevGoalKey) {
+        prevGoalKey = nextGoalKey;
+        goalNotified = false;
+      }
+
+      if (gc) {
+        const m = patchCellToWorldMeters(pg, gc);
+        const gy = sampleVisualSurfaceHeightMeters(ctx, m.eastM, m.northM);
+        beaconGroup.position.set(m.eastM, gy + 0.15, -m.northM);
+        beaconGroup.visible = true;
+      } else {
+        beaconGroup.visible = false;
+      }
+
+      if (routeGeo) {
+        routeGeo.dispose();
+        routeGeo = null;
+      }
+      if (ap.length >= 2) {
+        const pts: THREE.Vector3[] = [];
+        for (let i = 0; i < ap.length; i++) {
+          const m = patchCellToWorldMeters(pg, ap[i]);
+          const gy = sampleVisualSurfaceHeightMeters(ctx, m.eastM, m.northM);
+          pts.push(new THREE.Vector3(m.eastM, gy + 0.45, -m.northM));
+        }
+        const curve = new THREE.CatmullRomCurve3(pts);
+        routeGeo = new THREE.TubeGeometry(
+          curve,
+          Math.min(320, ap.length * 4),
+          0.52,
+          5,
+          false
+        );
+        routeMesh.geometry.dispose();
+        routeMesh.geometry = routeGeo;
+        routeMesh.visible = true;
+      } else {
+        routeMesh.visible = false;
+      }
+    };
+    rebuildRouteFnRef.current = rebuildRouteAndGoal;
+    rebuildRouteAndGoal();
+
+    // Driving, Rock Physics & Autonomous Agent State
+    let pose: Rover3DPose = {
+      eastM: 0,
+      northM: 0,
+      yawRad: 0,
+      speedMps: 0,
+      wheelSpinRad: 0,
+    };
+    let lastSafePose: Rover3DPose = { ...pose };
+    let totalDistanceMeters = 0;
+    let isSlopeBlocked = false;
+    let isRockBlocked = false;
+    let lastChunkCenterCx = 999999;
+    let lastChunkCenterCz = 999999;
+    let lastSkirtEast = 999999;
+    let lastSkirtNorth = 999999;
+    let lastRockEast = 999999;
+    let lastRockNorth = 999999;
+    let lastTrailEast = 0;
+    let lastTrailNorth = 0;
+    let lastTelemetryPushMs = 0;
+    let lastSensorPushMs = 0;
+    let bumpPitchRad = 0;
+    let bumpRollRad = 0;
+
+    // Autonomous agent runtime metrics
+    let agentWaypointIdx = 0;
+    let agentDetours = 0;
+    let agentDetourMeters = 0;
+    let agentActualMeters = 0;
+    let agentCollisions = 0;
+    let agentDetourActive = false;
+    let agentGlobalDistKm = 0;
+    let lastAgentPushMs = 0;
+
+    let dropElapsed = reducedMotion ? 1.4 : 0;
+    const dropDuration = 1.4;
+    let orbitYawOffset = 0;
+    let orbitPitchOffset = 0.24;
+
+    const refreshTerrainAroundRover = (force = false) => {
+      const cx = Math.round(pose.eastM / CHUNK_SIZE_M);
+      const cz = Math.round(-pose.northM / CHUNK_SIZE_M);
+      if (force || cx !== lastChunkCenterCx || cz !== lastChunkCenterCz) {
+        lastChunkCenterCx = cx;
+        lastChunkCenterCz = cz;
+        let idx = 0;
+        for (let dz = -1; dz <= 1; dz++) {
+          for (let dx = -1; dx <= 1; dx++) {
+            const c = chunks[idx++];
+            const tcx = cx + dx;
+            const tcz = cz + dz;
+            const key = `${tcx},${tcz}`;
+            if (force || c.key !== key) {
+              c.key = key;
+              c.cx = tcx;
+              c.cz = tcz;
+              const worldX = tcx * CHUNK_SIZE_M;
+              const worldZ = tcz * CHUNK_SIZE_M;
+              c.mesh.position.set(worldX, 0, worldZ);
+              populateChunkGeometry(c.geo, worldX, -worldZ);
+            }
+          }
+        }
+      }
+
+      if (
+        force ||
+        Math.hypot(pose.eastM - lastSkirtEast, pose.northM - lastSkirtNorth) > 260
+      ) {
+        lastSkirtEast = pose.eastM;
+        lastSkirtNorth = pose.northM;
+        skirtMesh.position.set(pose.eastM, -0.45, -pose.northM);
+        populateChunkGeometry(skirtGeo, pose.eastM, pose.northM);
+      }
+
+      if (
+        force ||
+        Math.hypot(pose.eastM - lastRockEast, pose.northM - lastRockNorth) > 16
+      ) {
+        lastRockEast = pose.eastM;
+        lastRockNorth = pose.northM;
+        updateStatisticalRocks(pose.eastM, pose.northM);
+      }
+    };
+
+    refreshSurfaceFnRef.current = () => {
+      refreshTerrainAroundRover(true);
+      rebuildRouteAndGoal();
+    };
+
+    startAgentFnRef.current = () => {
+      agentWaypointIdx = 0;
+      agentDetours = 0;
+      agentDetourMeters = 0;
+      agentActualMeters = 0;
+      agentCollisions = 0;
+      agentDetourActive = false;
+      agentGlobalDistKm = computePathDistanceKm(
+        propsRef.current.patchGrid,
+        propsRef.current.agentPath
+      );
+    };
+
+    refreshTerrainAroundRover(true);
+
+    const initY = sampleVisualSurfaceHeightMeters(getEffectiveSurfaceCtx(), 0, 0);
+    camera.position.set(28, initY + 210, 85);
+    camera.lookAt(0, initY, 0);
+
+    // Input Handling
+    const keys = {
+      forward: false,
+      backward: false,
+      left: false,
+      right: false,
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (propsRef.current.paused) return;
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) {
+        return;
+      }
+      let handled = true;
+      switch (e.key) {
+        case 'w':
+        case 'W':
+        case 'ArrowUp':
+          keys.forward = true;
+          break;
+        case 's':
+        case 'S':
+        case 'ArrowDown':
+          keys.backward = true;
+          break;
+        case 'a':
+        case 'A':
+        case 'ArrowLeft':
+          keys.left = true;
+          break;
+        case 'd':
+        case 'D':
+        case 'ArrowRight':
+          keys.right = true;
+          break;
+        default:
+          handled = false;
+      }
+      if (handled) e.preventDefault();
+    };
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      switch (e.key) {
+        case 'w':
+        case 'W':
+        case 'ArrowUp':
+          keys.forward = false;
+          break;
+        case 's':
+        case 'S':
+        case 'ArrowDown':
+          keys.backward = false;
+          break;
+        case 'a':
+        case 'A':
+        case 'ArrowLeft':
+          keys.left = false;
+          break;
+        case 'd':
+        case 'D':
+        case 'ArrowRight':
+          keys.right = false;
+          break;
+      }
+    };
+
+    const onBlur = () => {
+      keys.forward = false;
+      keys.backward = false;
+      keys.left = false;
+      keys.right = false;
+    };
+
+    let dragPtr: { id: number; x: number; y: number } | null = null;
+    const domEl = renderer.domElement;
+
+    const onPtrDown = (e: PointerEvent) => {
+      if (e.button !== 0) return;
+      dragPtr = { id: e.pointerId, x: e.clientX, y: e.clientY };
+    };
+    const onPtrMove = (e: PointerEvent) => {
+      if (!dragPtr || dragPtr.id !== e.pointerId) return;
+      const dx = e.clientX - dragPtr.x;
+      const dy = e.clientY - dragPtr.y;
+      dragPtr.x = e.clientX;
+      dragPtr.y = e.clientY;
+      orbitYawOffset -= dx * 0.0055 * propsRef.current.sensitivity;
+      orbitPitchOffset = Math.max(
+        0.08,
+        Math.min(0.82, orbitPitchOffset + dy * 0.004 * propsRef.current.sensitivity)
+      );
+    };
+    const onPtrUp = (e: PointerEvent) => {
+      if (dragPtr && dragPtr.id === e.pointerId) dragPtr = null;
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onBlur);
+    domEl.addEventListener('pointerdown', onPtrDown);
+    domEl.addEventListener('pointermove', onPtrMove);
+    domEl.addEventListener('pointerup', onPtrUp);
+    domEl.addEventListener('pointercancel', onPtrUp);
+
+    recoverFnRef.current = () => {
+      pose = { ...lastSafePose, speedMps: 0 };
+      isSlopeBlocked = false;
+      isRockBlocked = false;
+      lunarAudio.setEngineActivity(0);
+      refreshTerrainAroundRover(true);
+    };
+
+    restartFnRef.current = () => {
+      pose = {
+        eastM: 0,
+        northM: 0,
+        yawRad: 0,
+        speedMps: 0,
+        wheelSpinRad: 0,
+      };
+      lastSafePose = { ...pose };
+      totalDistanceMeters = 0;
+      isSlopeBlocked = false;
+      isRockBlocked = false;
+      goalNotified = false;
+      lastTrailEast = 0;
+      lastTrailNorth = 0;
+      trackCount = 0;
+      trackCursor = 0;
+      tracksMesh.count = 0;
+      lastTrackEast = 0;
+      lastTrackNorth = 0;
+      agentWaypointIdx = 0;
+      agentDetours = 0;
+      agentDetourMeters = 0;
+      agentActualMeters = 0;
+      agentCollisions = 0;
+      agentDetourActive = false;
+      dropElapsed = reducedMotion ? 1.4 : 0;
+      orbitYawOffset = 0;
+      orbitPitchOffset = 0.24;
+      refreshTerrainAroundRover(true);
+    };
+
+    const onResize = () => {
+      if (!mount) return;
+      const nw = mount.clientWidth || window.innerWidth;
+      const nh = mount.clientHeight || window.innerHeight;
+      camera.aspect = nw / nh;
+      camera.updateProjectionMatrix();
+      renderer.setSize(nw, nh);
+    };
+    window.addEventListener('resize', onResize);
+
+    const clock = new THREE.Clock();
+    let lastQuality = propsRef.current.quality;
+    const wheelDeltas = [0, 0, 0, 0, 0, 0];
+
+    const afterDraw = (cb: () => void) => {
+      const gl = renderer.getContext() as WebGL2RenderingContext;
+      if (!gl || typeof gl.fenceSync !== 'function') {
+        timeoutId = window.setTimeout(cb, 80);
+        return;
+      }
+      const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+      gl.flush();
+      const poll = () => {
+        if (disposed) {
+          if (sync) gl.deleteSync(sync);
+          return;
+        }
+        const st = sync && gl.getSyncParameter(sync, gl.SYNC_STATUS);
+        if (st === gl.UNSIGNALED) {
+          timeoutId = window.setTimeout(poll, 5);
+        } else {
+          if (sync) gl.deleteSync(sync);
+          timeoutId = window.setTimeout(cb, 80);
+        }
+      };
+      timeoutId = window.setTimeout(poll, 5);
+    };
+
+    const tick = () => {
+      if (disposed) return;
+      const rawDt = clock.getDelta();
+      const p = propsRef.current;
+      const dt = p.paused ? 0 : Math.min(0.05, rawDt);
+      const effCtx = getEffectiveSurfaceCtx();
+
+      if (p.quality !== lastQuality) {
+        lastQuality = p.quality;
+        renderer.shadowMap.enabled = lastQuality !== 'low';
+        renderer.setPixelRatio(
+          isSoftwareGl || lastQuality === 'low'
+            ? 1
+            : lastQuality === 'medium'
+              ? Math.min(window.devicePixelRatio || 1, 1.35)
+              : Math.min(window.devicePixelRatio || 1, 2)
+        );
+      }
+
+      // Sync illustrative toggles cleanly
+      const illu = p.illustrativeDetailEnabled;
+      shaderUniforms.uSlopeOverlay.value = p.showSlopeOverlay ? 1.0 : 0.0;
+      shaderUniforms.uCautionDeg.value = p.cautionDeg;
+      shaderUniforms.uForbiddenDeg.value = p.forbiddenDeg;
+      shaderUniforms.uIllustrativeDetail.value = illu ? 1.0 : 0.0;
+      terrainMat.normalScale.copy(illu ? _normalTexScale : _zeroNormalScale);
+      earthshineLight.visible = p.earthshineEnabled && illu;
+      stars.visible = illu;
+      dustPoints.visible = illu;
+      tracksMesh.visible = illu;
+
+      const sunRad = (Math.max(2, Math.min(80, p.sunAngleDeg)) * Math.PI) / 180;
+      const sunDist = 220;
+      const sx = Math.cos(sunRad) * Math.cos(0.45) * sunDist;
+      const sy = Math.sin(sunRad) * sunDist;
+      const sz = Math.cos(sunRad) * Math.sin(0.45) * sunDist;
+
+      // Forward 15 m hazard sensor scan
+      const sensorScan = scanForwardSensor(
+        effCtx,
+        pose,
+        activeRocks,
+        p.cautionDeg,
+        p.forbiddenDeg
+      );
+
+      // Update sensor cone color & 3D hazard pins
+      sensorConeMat.color.setHex(
+        sensorScan.hasBlockingHazard
+          ? 0xe5533d
+          : sensorScan.hasCautionHazard
+            ? 0xf2a541
+            : 0x5fd0c5
+      );
+      sensorConeMat.opacity = sensorScan.hasBlockingHazard ? 0.24 : 0.14;
+
+      const pinCount = Math.min(MAX_SENSOR_PINS, sensorScan.detections.length);
+      for (let i = 0; i < pinCount; i++) {
+        const det = sensorScan.detections[i];
+        const py = sampleVisualSurfaceHeightMeters(effCtx, det.eastM, det.northM) + 0.25;
+        _pinDummy.position.set(det.eastM, py, -det.northM);
+        _pinDummy.rotation.set(0, 0, 0);
+        const s = det.severity === 'critical' ? 1.25 : 0.88;
+        _pinDummy.scale.set(s, 1, s);
+        _pinDummy.updateMatrix();
+        sensorPinInstances.setMatrixAt(i, _pinDummy.matrix);
+        _pinColor.setHex(det.severity === 'critical' ? 0xe5533d : 0xf2a541);
+        sensorPinInstances.setColorAt(i, _pinColor);
+      }
+      sensorPinInstances.count = pinCount;
+      sensorPinInstances.visible = pinCount > 0;
+      sensorPinInstances.instanceMatrix.needsUpdate = true;
+      if (sensorPinInstances.instanceColor) {
+        sensorPinInstances.instanceColor.needsUpdate = true;
+      }
+
+      // Combine manual controls OR reactive autonomous agent
+      const joy = touchJoystickRef.current;
+      const kThrottle = (keys.forward ? 1 : 0) - (keys.backward ? 1 : 0);
+      const kSteer = (keys.left ? 1 : 0) - (keys.right ? 1 : 0);
+      const manualThrottle = Math.max(-1, Math.min(1, kThrottle + joy.throttle));
+      const manualSteer = Math.max(-1, Math.min(1, kSteer + joy.steer));
+      const manualOverride =
+        Math.abs(manualThrottle) > 0.15 || Math.abs(manualSteer) > 0.15;
+
+      let throttle = manualThrottle;
+      let steer = manualSteer;
+
+      if (p.autoAgentActive && p.goalCell && dt > 0 && dropElapsed >= dropDuration) {
+        if (manualOverride) {
+          callbacksRef.current.onAgentStateChange({
+            active: false,
+            completed: false,
+            globalDistanceKm: agentGlobalDistKm,
+            actualDistanceKm: agentActualMeters / 1000,
+            localDetours: agentDetours,
+            localDetourMeters: agentDetourMeters,
+            collisions: agentCollisions,
+            detourActive: false,
+          });
+        } else {
+          const agentOut = computeReactiveAgentStep(
+            pose,
+            p.patchGrid,
+            p.agentPath,
+            p.goalCell,
+            agentWaypointIdx,
+            sensorScan,
+            agentDetourActive
+          );
+          agentWaypointIdx = agentOut.waypointIdx;
+          if (agentOut.enteredDetour) agentDetours++;
+          agentDetourActive = agentOut.detourActive;
+          throttle = agentOut.throttle;
+          steer = agentOut.steer;
+
+          if (agentOut.reachedGoal) {
+            callbacksRef.current.onAgentStateChange({
+              active: false,
+              completed: true,
+              globalDistanceKm: agentGlobalDistKm,
+              actualDistanceKm: agentActualMeters / 1000,
+              localDetours: agentDetours,
+              localDetourMeters: agentDetourMeters,
+              collisions: agentCollisions,
+              detourActive: false,
+            });
+          }
+        }
+      }
+
+      let rockBumpPitchDeg = 0;
+      let rockBumpRollDeg = 0;
+      let wheelLifts = [0, 0, 0, 0, 0, 0];
+
+      if (dt > 0 && dropElapsed >= dropDuration) {
+        const outcome = stepRover3DKinematics(
+          effCtx,
+          pose,
+          lastSafePose,
+          throttle,
+          steer,
+          dt,
+          14.5,
+          1.45 * p.sensitivity,
+          p.forbiddenDeg,
+          isSlopeBlocked
+        );
+
+        const moveEast = outcome.pose.eastM - pose.eastM;
+        const moveNorth = outcome.pose.northM - pose.northM;
+        const rockEval =
+          illu && p.rockAbundance > 0.01
+            ? evaluateRockInteraction(
+                activeRocks,
+                outcome.pose,
+                roverRig.wheelOffsets,
+                moveEast,
+                moveNorth
+              )
+            : {
+                blocked: false,
+                blockingRock: null,
+                bumpPitchDeg: 0,
+                bumpRollDeg: 0,
+                wheelLifts: [0, 0, 0, 0, 0, 0],
+              };
+
+        rockBumpPitchDeg = rockEval.bumpPitchDeg;
+        rockBumpRollDeg = rockEval.bumpRollDeg;
+        wheelLifts = rockEval.wheelLifts;
+
+        if (rockEval.blocked) {
+          pose = {
+            eastM: pose.eastM,
+            northM: pose.northM,
+            yawRad: outcome.pose.yawRad,
+            speedMps: 0,
+            wheelSpinRad: pose.wheelSpinRad,
+          };
+          if (!isRockBlocked) {
+            isRockBlocked = true;
+            if (p.autoAgentActive) agentCollisions++;
+            lunarAudio.playCollision();
+            callbacksRef.current.onCollision(
+              outcome.slopeDeg,
+              'rock',
+              rockEval.blockingRock?.heightM
+            );
+          }
+        } else {
+          isRockBlocked = false;
+          pose = outcome.pose;
+          lastSafePose = outcome.lastSafePose;
+          totalDistanceMeters += outcome.stepDistanceMeters;
+
+          if (p.autoAgentActive) {
+            agentActualMeters += outcome.stepDistanceMeters;
+            if (agentDetourActive) {
+              agentDetourMeters += outcome.stepDistanceMeters;
+            }
+          }
+
+          if (outcome.collided) {
+            isSlopeBlocked = true;
+            if (p.autoAgentActive) agentCollisions++;
+            lunarAudio.playCollision();
+            callbacksRef.current.onCollision(outcome.slopeDeg, 'slope');
+          } else if (outcome.slopeDeg < p.forbiddenDeg) {
+            isSlopeBlocked = false;
+          }
+        }
+
+        if (Math.abs(pose.speedMps) > 0.35 && !rockEval.blocked && !outcome.collided) {
+          lunarAudio.setEngineActivity(Math.min(1, Math.abs(pose.speedMps) / 12));
+          if (sensorScan.hasCautionHazard && sensorScan.minClearanceDistM !== null && sensorScan.minClearanceDistM < 12) {
+            lunarAudio.playSensorWarning(sensorScan.hasBlockingHazard);
+          }
+        } else {
+          lunarAudio.setEngineActivity(0);
+        }
+
+        if (Math.hypot(pose.eastM - lastTrailEast, pose.northM - lastTrailNorth) >= 12) {
+          lastTrailEast = pose.eastM;
+          lastTrailNorth = pose.northM;
+          const elev = sampleRealDemHeightMeters(effCtx, pose.eastM, pose.northM);
+          callbacksRef.current.onTrailSample(
+            pose.eastM,
+            pose.northM,
+            outcome.slopeDeg,
+            elev
+          );
+        }
+
+        if (p.goalCell && !goalNotified) {
+          const gm = patchCellToWorldMeters(p.patchGrid, p.goalCell);
+          if (Math.hypot(pose.eastM - gm.eastM, pose.northM - gm.northM) <= 24) {
+            goalNotified = true;
+            lunarAudio.playGoalReached();
+            callbacksRef.current.onGoalReached();
+          }
+        }
+      } else {
+        lunarAudio.setEngineActivity(0);
+      }
+
+      refreshTerrainAroundRover(false);
+
+      // Ground rover body & 6-wheel rocker-bogie articulation
+      const roverY = sampleVisualSurfaceHeightMeters(effCtx, pose.eastM, pose.northM);
+      const fwdE = -Math.sin(pose.yawRad);
+      const fwdN = Math.cos(pose.yawRad);
+      const rightE = Math.cos(pose.yawRad);
+      const rightN = Math.sin(pose.yawRad);
+
+      const hFront = sampleVisualSurfaceHeightMeters(
+        effCtx,
+        pose.eastM + fwdE * 1.15,
+        pose.northM + fwdN * 1.15
+      );
+      const hBack = sampleVisualSurfaceHeightMeters(
+        effCtx,
+        pose.eastM - fwdE * 1.15,
+        pose.northM - fwdN * 1.15
+      );
+      const hRight = sampleVisualSurfaceHeightMeters(
+        effCtx,
+        pose.eastM + rightE * 1.02,
+        pose.northM + rightN * 1.02
+      );
+      const hLeft = sampleVisualSurfaceHeightMeters(
+        effCtx,
+        pose.eastM - rightE * 1.02,
+        pose.northM - rightN * 1.02
+      );
+
+      _planeZ.set(-fwdE * 2.3, -(hFront - hBack), fwdN * 2.3).normalize();
+      _planeX.set(rightE * 2.04, hRight - hLeft, -rightN * 2.04).normalize();
+      _planeY.crossVectors(_planeZ, _planeX).normalize();
+      _planeZ.crossVectors(_planeX, _planeY).normalize();
+      _rotMat.makeBasis(_planeX, _planeY, _planeZ);
+
+      roverRig.root.position.set(pose.eastM, roverY, -pose.northM);
+      roverRig.root.quaternion.setFromRotationMatrix(_rotMat);
+
+      // Smoothly tilt body over small traversable rocks (<= 0.36 m)
+      const dampBump = 1 - Math.exp(-12 * (dt || 0.016));
+      bumpPitchRad += ((rockBumpPitchDeg * Math.PI) / 180 - bumpPitchRad) * dampBump;
+      bumpRollRad += ((rockBumpRollDeg * Math.PI) / 180 - bumpRollRad) * dampBump;
+      roverRig.bodyGroup.rotation.x = bumpPitchRad;
+      roverRig.bodyGroup.rotation.z = bumpRollRad;
+
+      for (let i = 0; i < roverRig.wheelOffsets.length; i++) {
+        const wo = roverRig.wheelOffsets[i];
+        const wx = pose.eastM + rightE * wo.x - fwdE * wo.z;
+        const wn = pose.northM + rightN * wo.x - fwdN * wo.z;
+        const wy = sampleVisualSurfaceHeightMeters(effCtx, wx, wn);
+        wheelDeltas[i] = wy - roverY + wheelLifts[i];
+      }
+      updateRoverSuspensionAndWheels(
+        roverRig,
+        pose.wheelSpinRad,
+        steer,
+        wheelDeltas,
+        dt || 0.016
+      );
+
+      // Persistent wheel tracks behind moving rover
+      if (
+        illu &&
+        dt > 0 &&
+        Math.hypot(pose.eastM - lastTrackEast, pose.northM - lastTrackNorth) >= 0.72
+      ) {
+        lastTrackEast = pose.eastM;
+        lastTrackNorth = pose.northM;
+        stampWheelTrackPair(effCtx, pose, roverRig.root.quaternion, rightE, rightN);
+      }
+
+      // Dust plumes behind rear wheels
+      if (!p.paused && illu) {
+        if (Math.abs(pose.speedMps) > 1.2 && p.quality !== 'low') {
+          for (const side of [-1.02, 1.02]) {
+            const idx3 = dustCursor * 3;
+            dustPositions[idx3] = pose.eastM + rightE * side - fwdE * 1.1;
+            dustPositions[idx3 + 1] = roverY + 0.16;
+            dustPositions[idx3 + 2] = -(pose.northM + rightN * side - fwdN * 1.1);
+            dustVel[idx3] =
+              (-fwdE * 1.4 + (Math.random() - 0.5) * 1.2) *
+              (Math.abs(pose.speedMps) / 10);
+            dustVel[idx3 + 1] = 0.7 + Math.random() * 0.9;
+            dustVel[idx3 + 2] =
+              (fwdN * 1.4 + (Math.random() - 0.5) * 1.2) *
+              (Math.abs(pose.speedMps) / 10);
+            dustLife[dustCursor] = 0.85;
+            dustCursor = (dustCursor + 1) % DUST_COUNT;
+          }
+        }
+        for (let i = 0; i < DUST_COUNT; i++) {
+          if (dustLife[i] > 0) {
+            dustLife[i] -= dt;
+            const i3 = i * 3;
+            dustPositions[i3] += dustVel[i3] * dt;
+            dustPositions[i3 + 1] += dustVel[i3 + 1] * dt;
+            dustPositions[i3 + 2] += dustVel[i3 + 2] * dt;
+            dustVel[i3 + 1] -= 1.62 * dt;
+          } else {
+            dustPositions[i * 3 + 1] = -99999;
+          }
+        }
+        (dustGeo.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+      }
+
+      sunLight.position.set(pose.eastM + sx, roverY + sy, -pose.northM + sz);
+      sunLight.target.position.set(pose.eastM, roverY, -pose.northM);
+      earthshineLight.target.position.set(pose.eastM, roverY, -pose.northM);
+
+      if (beaconGroup.visible && !reducedMotion && !p.paused) {
+        const s = 1 + 0.18 * Math.sin(clock.elapsedTime * 3.0);
+        beaconGroup.children[0].scale.set(s, 1, s);
+      }
+
+      // Smooth Camera Placement
+      if (dropElapsed < dropDuration) {
+        dropElapsed = Math.min(dropDuration, dropElapsed + (dt || 0.016));
+        const t = dropElapsed / dropDuration;
+        const ease = 1 - Math.pow(1 - t, 3);
+        const startPos = _cockpitWorldPos.set(
+          pose.eastM + 26,
+          roverY + 205,
+          -pose.northM + 75
+        );
+        _camGoal.set(
+          pose.eastM - fwdE * 7.8,
+          roverY + 3.4,
+          -(pose.northM - fwdN * 7.8)
+        );
+        camera.position.lerpVectors(startPos, _camGoal, ease);
+        camera.lookAt(pose.eastM + fwdE * 4, roverY + 1.1, -(pose.northM + fwdN * 4));
+      } else if (p.cameraMode === 'cockpit') {
+        roverRig.cockpitAnchor.getWorldPosition(_cockpitWorldPos);
+        _cockpitLookWorld
+          .copy(_fwdLocal)
+          .applyQuaternion(roverRig.root.quaternion)
+          .multiplyScalar(22)
+          .add(_cockpitWorldPos);
+        camera.position.copy(_cockpitWorldPos);
+        camera.lookAt(_cockpitLookWorld);
+      } else if (p.cameraMode === 'overhead') {
+        _camGoal.set(pose.eastM, roverY + 46, -pose.northM + 16);
+        _lookGoal.set(pose.eastM + fwdE * 6, roverY, -(pose.northM + fwdN * 6));
+        const damp = reducedMotion ? 1 : 1 - Math.exp(-8 * (dt || 0.016));
+        camera.position.lerp(_camGoal, damp);
+        camera.lookAt(_lookGoal);
+      } else {
+        if (!dragPtr && Math.abs(throttle) > 0.1 && dt > 0) {
+          orbitYawOffset *= Math.exp(-1.4 * dt);
+        }
+        const effYaw = pose.yawRad + orbitYawOffset;
+        const backE = Math.sin(effYaw);
+        const backN = -Math.cos(effYaw);
+        const camDist = 8.4;
+        const camHeight = 2.6 + orbitPitchOffset * 7.5;
+        const desiredCamX = pose.eastM + backE * camDist;
+        const desiredCamZ = -(pose.northM + backN * camDist);
+        const groundUnderCam = sampleVisualSurfaceHeightMeters(
+          effCtx,
+          desiredCamX,
+          -desiredCamZ
+        );
+        const desiredCamY = Math.max(roverY + camHeight, groundUnderCam + 1.8);
+
+        _camGoal.set(desiredCamX, desiredCamY, desiredCamZ);
+        _lookGoal.set(
+          pose.eastM + fwdE * 5.2,
+          roverY + 1.25,
+          -(pose.northM + fwdN * 5.2)
+        );
+        const damp = reducedMotion ? 1 : 1 - Math.exp(-9 * (dt || 0.016));
+        camera.position.lerp(_camGoal, damp);
+        camera.lookAt(_lookGoal);
+      }
+
+      const nowMs = performance.now();
+      if (nowMs - lastTelemetryPushMs > 72) {
+        lastTelemetryPushMs = nowMs;
+        const realSlope = sampleRealSlopeInfo(effCtx, pose.eastM, pose.northM);
+        const { pitchDeg, rollDeg } = computeRoverPitchRollDeg(
+          realSlope.gradEast,
+          realSlope.gradNorth,
+          pose.yawRad
+        );
+        const { latDeg, lonDeg } = eastNorthToLatLon(
+          effCtx.landingLatDeg,
+          effCtx.landingLonDeg,
+          pose.eastM,
+          pose.northM,
+          effCtx.meta.radiusKm
+        );
+        const elevM = sampleRealDemHeightMeters(effCtx, pose.eastM, pose.northM);
+        callbacksRef.current.onTelemetry({
+          eastM: pose.eastM,
+          northM: pose.northM,
+          latDeg,
+          lonDeg,
+          elevationMeters: elevM,
+          slopeDeg: realSlope.slopeDeg,
+          pitchDeg,
+          rollDeg,
+          speedMps: pose.speedMps,
+          yawRad: pose.yawRad,
+          distanceKm: totalDistanceMeters / 1000,
+          illustrativeDetail: isPointUsingIllustrativeDetail(
+            effCtx,
+            pose.eastM,
+            pose.northM
+          ),
+          inSite5m: isPointInSite5m(effCtx, pose.eastM, pose.northM),
+          isBlocked: isSlopeBlocked || isRockBlocked,
+        });
+      }
+
+      if (nowMs - lastSensorPushMs > 105) {
+        lastSensorPushMs = nowMs;
+        callbacksRef.current.onSensorUpdate(sensorScan);
+      }
+
+      if (p.autoAgentActive && nowMs - lastAgentPushMs > 180) {
+        lastAgentPushMs = nowMs;
+        callbacksRef.current.onAgentStateChange({
+          active: true,
+          completed: false,
+          globalDistanceKm: agentGlobalDistKm,
+          actualDistanceKm: agentActualMeters / 1000,
+          localDetours: agentDetours,
+          localDetourMeters: agentDetourMeters,
+          collisions: agentCollisions,
+          detourActive: agentDetourActive,
+        });
+      }
+
+      renderer.render(scene, camera);
+      if (isSoftwareGl) {
+        afterDraw(tick);
+      } else {
+        frameId = window.requestAnimationFrame(tick);
+      }
+    };
+
+    tick();
+
+    return () => {
+      disposed = true;
+      lunarAudio.setEngineActivity(0);
+      if (frameId) window.cancelAnimationFrame(frameId);
+      if (timeoutId) window.clearTimeout(timeoutId);
+      window.removeEventListener('resize', onResize);
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onBlur);
+      domEl.removeEventListener('pointerdown', onPtrDown);
+      domEl.removeEventListener('pointermove', onPtrMove);
+      domEl.removeEventListener('pointerup', onPtrUp);
+      domEl.removeEventListener('pointercancel', onPtrUp);
+
+      chunks.forEach((c) => c.geo.dispose());
+      skirtGeo.dispose();
+      terrainMat.dispose();
+      regolithPbr.dispose();
+      rockNearGeo.dispose();
+      rockFarGeo.dispose();
+      rockMat.dispose();
+      trackGeo.dispose();
+      trackMat.dispose();
+      sensorConeGeo.dispose();
+      sensorConeMat.dispose();
+      sensorPinGeo.dispose();
+      sensorPinMat.dispose();
+      dustGeo.dispose();
+      dustMat.dispose();
+      starGeo.dispose();
+      starMat.dispose();
+      routeMesh.geometry.dispose();
+      if (routeGeo && routeGeo !== routeMesh.geometry) {
+        routeGeo.dispose();
+      }
+      routeMat.dispose();
+      beaconRingGeo.dispose();
+      beaconRingMat.dispose();
+      beaconBeamGeo.dispose();
+      beaconBeamMat.dispose();
+      roverRig.dispose();
+      envTarget.dispose();
+      renderer.dispose();
+    };
+  }, [surfaceContext]);
+
+  return (
+    <div className="relative w-full h-full overflow-hidden bg-[#020308]">
+      <div
+        ref={mountRef}
+        aria-label="3D მთვარის ზედაპირზე მოძრაობა"
+        className={`w-full h-full cursor-grab active:cursor-grabbing ${
+          quality !== 'low' ? 'lunar-grade' : ''
+        }`}
+      />
+      {showRedFlash && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-0 border-4 border-[#E5533D] bg-[#E5533D]/22 transition-opacity duration-300"
+        />
+      )}
+    </div>
+  );
+}
