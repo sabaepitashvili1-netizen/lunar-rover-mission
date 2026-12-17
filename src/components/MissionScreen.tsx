@@ -11,14 +11,19 @@ import {
   EyeOff,
   FolderOpen,
   Globe,
+  Images,
   Layers,
   MessageSquare,
   Moon,
+  Pause,
+  PictureInPicture2,
   Play,
   Radar,
   RefreshCw,
   RotateCcw,
+  Route,
   Send,
+  SkipForward,
   SlidersHorizontal,
   Sparkles,
   Square,
@@ -57,7 +62,30 @@ import {
   type SurfaceContext,
 } from '../lib/lunarTerrain3d.ts';
 import { createReportRecord } from '../lib/missionHistory.ts';
+import {
+  createMissionId,
+  deletePhotoFromMissionStore,
+  savePhotoToMissionStore,
+  upsertMissionFolder,
+} from '../lib/missionStore.ts';
 import { loadMoonHeightSource, type MoonHeightSource } from '../lib/moonLoader.ts';
+import {
+  assignWaypointLetters,
+  clearMissionDraft,
+  createStartWaypoint,
+  createWaypointFromCell,
+  formatDurationKa,
+  loadMissionDraft,
+  MAX_WAYPOINTS,
+  moveWaypoint,
+  optimizeWaypointOrder,
+  planMultiLegMission,
+  removeWaypointById,
+  reorderWaypoints,
+  saveMissionDraft,
+  type MultiLegPlanResult,
+  type UnsafeLegRecoveryOptions,
+} from '../lib/multiWaypoint.ts';
 import { computeMissionPar, evaluateMissionStars } from '../lib/realMissions.ts';
 import type {
   ForwardSensorScan,
@@ -73,17 +101,29 @@ import {
 } from '../lib/settings.ts';
 import { computeSkyEphemeris } from '../lib/astronomySky.ts';
 import { validateTerrainJson, type TerrainData } from '../lib/terrain.ts';
+import { cellToPatchLatLon, latLonToPatchCell } from '../lib/terrainFeatures.ts';
 import type {
+  LegExecutionRecord,
   MissionCycleStage,
+  MissionPhotoSummary,
   MissionPlan,
   MissionReportRecord,
   MissionRunLog,
+  MissionWaypoint,
+  PhotoScheduleRule,
+  PhotoTriggerKind,
+  PlannedMissionLeg,
   RunEventEntry,
   RunEventKind,
   RunMetrics,
+  StoredMissionPhoto,
+  TrackSampleRow,
+  WaypointActionKind,
+  WaypointOptimizationResult,
 } from '../types/mission.ts';
 import { createInitialSkySettings, type SkySettingsState } from '../types/sky.ts';
 import { InclinometerGauge } from './InclinometerGauge.tsx';
+import type { QueuedGlobeWaypoint } from './IntroMoonScreen.tsx';
 import {
   MissionDrive3DView,
   type AgentProgressReport,
@@ -91,8 +131,10 @@ import {
   type LiveTelemetry3D,
 } from './MissionDrive3DView.tsx';
 import { MissionMinimap } from './MissionMinimap.tsx';
+import { PhotoGalleryPanel } from './PhotoGalleryPanel.tsx';
 import { SkyControlPanel } from './SkyControlPanel.tsx';
 import { TouchJoystick, type JoystickAxis } from './TouchJoystick.tsx';
+import { WaypointPanel } from './WaypointPanel.tsx';
 
 interface MissionScreenProps {
   terrain: TerrainData | null;
@@ -107,9 +149,11 @@ interface MissionScreenProps {
   paused: boolean;
   restartNonce: number;
   initialTaskRequest?: { id: number; text: string } | null;
+  initialWaypoints?: { id: number; items: QueuedGlobeWaypoint[] } | null;
   initialManualMode?: boolean;
   onClearInitialTask?: () => void;
-  onSaveMissionReport?: (report: MissionReportRecord) => void;
+  onSaveMissionReport?: (report: MissionReportRecord, photos?: StoredMissionPhoto[]) => void;
+  onMissionFolderChanged?: () => void;
   onRetryLoadTerrain: () => void;
   onLoadLocalTerrain: (data: TerrainData) => void;
   maxSlopeDeg: number;
@@ -122,12 +166,13 @@ interface MissionScreenProps {
   agentRun: RunMetrics | null;
   onSaveManualRun: (run: RunMetrics | null) => void;
   onSaveAgentRun: (run: RunMetrics | null) => void;
-  onOpenDebrief: () => void;
+  onOpenDebrief: (photos?: StoredMissionPhoto[]) => void;
   onBackToGlobe: () => void;
 }
 
 const CAMERA_MODE_LABELS: Record<CameraMode, string> = {
   chase: 'დადევნება',
+  mast: 'ანძის კამერა',
   cockpit: 'კაბინა',
   overhead: 'ზემოდან',
 };
@@ -140,7 +185,7 @@ const LANDFORM_LABELS: Record<LandformClass, string> = {
 };
 
 const QUICK_TASK_CHIPS: ReadonlyArray<string> = [
-  'წადი იმ ბორცვთან, კრატერები და ციცაბო ფერდობები აარიდე',
+  'წადი იმ ბორცვთან, კრატერები აარიდე და გზაში ფოტოები გადაიღე',
   'იპოვე ყველაზე უსაფრთხო გზა 5 კმ-ზე',
   'დაბრუნდი საწყის წერტილში',
 ];
@@ -164,9 +209,11 @@ export function MissionScreen({
   paused,
   restartNonce,
   initialTaskRequest,
+  initialWaypoints,
   initialManualMode = false,
   onClearInitialTask,
   onSaveMissionReport,
+  onMissionFolderChanged,
   onLoadLocalTerrain,
   maxSlopeDeg,
   onChangeMaxSlopeDeg,
@@ -202,7 +249,25 @@ export function MissionScreen({
   const [moonError, setMoonError] = useState<string | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
 
+  const [activeMissionId, setActiveMissionId] = useState<string>(() => createMissionId());
+  const [missionPhotos, setMissionPhotos] = useState<StoredMissionPhoto[]>([]);
+  const missionPhotosRef = useRef<StoredMissionPhoto[]>([]);
+  missionPhotosRef.current = missionPhotos;
+  const trackSamplesRef = useRef<TrackSampleRow[]>([]);
+
   const [cameraMode, setCameraMode] = useState<CameraMode>('chase');
+  const [pipEnabled, setPipEnabled] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 768 : true
+  );
+  const [captureRequest, setCaptureRequest] = useState<{
+    id: number;
+    trigger: PhotoTriggerKind;
+    label: string;
+  } | null>(null);
+  const [galleryOpen, setGalleryOpen] = useState(false);
+  const [storageError, setStorageError] = useState<string | null>(null);
+  const [activePhotoSchedule, setActivePhotoSchedule] = useState<PhotoScheduleRule[]>([]);
+
   const [showSlopeOverlay, setShowSlopeOverlay] = useState(true);
   const [illustrativeDetailEnabled, setIllustrativeDetailEnabled] = useState(true);
   const [rockAbundance, setRockAbundance] = useState(1.0);
@@ -247,6 +312,28 @@ export function MissionScreen({
   const [runEvents, setRunEvents] = useState<RunEventEntry[]>([]);
   const [reportGenerating, setReportGenerating] = useState(false);
 
+  // Multi-waypoint state (A..H up to 8 points)
+  const [waypoints, setWaypoints] = useState<MissionWaypoint[]>([]);
+  const [replacingWaypointId, setReplacingWaypointId] = useState<string | null>(null);
+  const [returnToStart, setReturnToStart] = useState(false);
+  const [fixedEndOptimization, setFixedEndOptimization] = useState(false);
+  const [optimizationResult, setOptimizationResult] =
+    useState<WaypointOptimizationResult | null>(null);
+  const [plannedLegs, setPlannedLegs] = useState<PlannedMissionLeg[]>([]);
+  const [activeLegIndex, setActiveLegIndex] = useState(0);
+  const [legExecRecords, setLegExecRecords] = useState<LegExecutionRecord[]>([]);
+  const [visitedOrder, setVisitedOrder] = useState<string[]>(['A']);
+  const [missionSessionNonce, setMissionSessionNonce] = useState(0);
+  const [executionPaused, setExecutionPaused] = useState(false);
+  const [pointActionPending, setPointActionPending] = useState<{
+    kind: 'photo' | 'wait';
+    letter: string;
+    label: string;
+    remainingSec: number;
+    legIndex: number;
+  } | null>(null);
+  const [waypointPanelOpen, setWaypointPanelOpen] = useState(false);
+
   // Georgian AI Task Console state
   const [aiDrawerOpen, setAiDrawerOpen] = useState(false);
   const [taskInput, setTaskInput] = useState(initialTaskRequest?.text ?? '');
@@ -256,12 +343,28 @@ export function MissionScreen({
   const [aiTrace, setAiTrace] = useState<AgentToolTraceStep[]>([]);
 
   const handledTaskIdRef = useRef<number | null>(null);
+  const handledGlobeWpsIdRef = useRef<number | null>(null);
   const execStartedAtRef = useRef<number>(0);
+  const legStartedAtRef = useRef<number>(0);
   const execFinalizedRef = useRef<boolean>(false);
+  const advancingLegLockRef = useRef<boolean>(false);
+  const pointActionTimerRef = useRef<number | null>(null);
   const runEventsRef = useRef<RunEventEntry[]>([]);
   runEventsRef.current = runEvents;
   const planSnapshotRef = useRef<MissionPlan | null>(null);
   planSnapshotRef.current = activePlan;
+  const waypointsRef = useRef<MissionWaypoint[]>([]);
+  waypointsRef.current = waypoints;
+  const plannedLegsRef = useRef<PlannedMissionLeg[]>([]);
+  plannedLegsRef.current = plannedLegs;
+  const activeLegIndexRef = useRef<number>(0);
+  activeLegIndexRef.current = activeLegIndex;
+  const legExecRecordsRef = useRef<LegExecutionRecord[]>([]);
+  legExecRecordsRef.current = legExecRecords;
+  const visitedOrderRef = useRef<string[]>(['A']);
+  visitedOrderRef.current = visitedOrder;
+  const returnToStartRef = useRef<boolean>(false);
+  returnToStartRef.current = returnToStart;
 
   const [perception, setPerception] = useState<RoverPerception | null>(null);
 
@@ -403,86 +506,272 @@ export function MissionScreen({
     return { x: center, y: center };
   }, [patchGrid]);
 
-  // Automatically pick a verifiable reachable goal beacon on site change
+  // Automatically pick a verifiable reachable goal beacon or restore multi-waypoint draft/globe queue on site change
   useEffect(() => {
     if (!patchGrid) return;
     onChangeStart(startCell);
-    const found = find3DMissionGoal(patchGrid, startCell, forbiddenDeg);
-    if (found) {
-      onChangeGoal(found.goalCell);
-      setAgentPath(found.path);
-      setAgentPhase('done');
-      const astarRes = findSafeRouteAStar(patchGrid, {
-        start: startCell,
-        goal: found.goalCell,
-        maxSlopeDeg: forbiddenDeg,
-        avoidCraters,
-        rockMarginM,
-        mode: planningMode,
-      });
-      const base = computeStraightLineBaseline(
-        {
-          size: patchGrid.size,
-          cellMeters: patchGrid.cellMeters,
-          heights: patchGrid.heights,
-        },
-        startCell,
-        found.goalCell,
-        forbiddenDeg
-      );
-      if (astarRes.found) {
-        const stepHeights = astarRes.path.map(
-          (pt) => patchGrid.heights[pt.y * patchGrid.size + pt.x]
+
+    const startWp = createStartWaypoint(
+      patchGrid,
+      startCell,
+      landingSite.latDeg,
+      landingSite.lonDeg
+    );
+
+    const buildDefaultSingle = () => {
+      const found = find3DMissionGoal(patchGrid, startCell, forbiddenDeg);
+      if (found) {
+        const destWp = createWaypointFromCell(
+          patchGrid,
+          found.goalCell,
+          landingSite.latDeg,
+          landingSite.lonDeg,
+          1,
+          { id: 'wp_goal_1', label: 'წერტილი B' }
         );
-        onSaveAgentRun({
-          mode: 'agent',
-          completed: true,
-          found: true,
-          distanceKm: astarRes.distanceKm,
-          globalDistanceKm: astarRes.distanceKm,
-          localDetours: 0,
-          localDetourMeters: 0,
-          replans: 0,
-          rocksAvoided: 0,
-          craterRimsAvoided: astarRes.craterRimsAvoided ?? 0,
-          riskScore: astarRes.riskScore ?? 0,
-          uphillMeters: astarRes.uphillMeters ?? 0,
-          collisions: 0,
-          steepestSlopeDeg: astarRes.steepestSlopeDeg,
-          elapsedMs: 0,
-          path: astarRes.path,
-          stepSlopesDeg: astarRes.stepSlopesDeg,
-          stepHeights,
-          maxSlopeLimitDeg: forbiddenDeg,
-          exploredCount: astarRes.exploredCount,
-          baseline: base,
+        const wps = [startWp, destWp];
+        const multiRes = planMultiLegMission(patchGrid, wps, {
+          maxSlopeDeg: forbiddenDeg,
+          avoidCraters,
+          rockMarginM,
+          mode: planningMode,
+          returnToStart: false,
         });
+        setWaypoints(wps);
+        setPlannedLegs(multiRes.legs);
+        setReturnToStart(false);
+        setOptimizationResult(null);
+        onChangeGoal(found.goalCell);
+        setAgentPath(found.path);
+        setAgentPhase('done');
+        const astarRes = findSafeRouteAStar(patchGrid, {
+          start: startCell,
+          goal: found.goalCell,
+          maxSlopeDeg: forbiddenDeg,
+          avoidCraters,
+          rockMarginM,
+          mode: planningMode,
+        });
+        const base = computeStraightLineBaseline(
+          {
+            size: patchGrid.size,
+            cellMeters: patchGrid.cellMeters,
+            heights: patchGrid.heights,
+          },
+          startCell,
+          found.goalCell,
+          forbiddenDeg
+        );
+        if (astarRes.found) {
+          const stepHeights = astarRes.path.map(
+            (pt) => patchGrid.heights[pt.y * patchGrid.size + pt.x]
+          );
+          onSaveAgentRun({
+            mode: 'agent',
+            completed: true,
+            found: true,
+            distanceKm: astarRes.distanceKm,
+            globalDistanceKm: astarRes.distanceKm,
+            localDetours: 0,
+            localDetourMeters: 0,
+            replans: 0,
+            rocksAvoided: 0,
+            craterRimsAvoided: astarRes.craterRimsAvoided ?? 0,
+            riskScore: astarRes.riskScore ?? 0,
+            uphillMeters: astarRes.uphillMeters ?? 0,
+            collisions: 0,
+            steepestSlopeDeg: astarRes.steepestSlopeDeg,
+            elapsedMs: 0,
+            path: astarRes.path,
+            stepSlopesDeg: astarRes.stepSlopesDeg,
+            stepHeights,
+            maxSlopeLimitDeg: forbiddenDeg,
+            exploredCount: astarRes.exploredCount,
+            baseline: base,
+          });
+        } else {
+          onSaveAgentRun(null);
+        }
       } else {
+        const fallback = Math.min(patchGrid.size - 4, startCell.x + 14);
+        const fbCell = { x: fallback, y: Math.max(4, startCell.y - 12) };
+        setWaypoints([startWp]);
+        setPlannedLegs([]);
+        onChangeGoal(fbCell);
+        setAgentPath([]);
+        setAgentPhase('idle');
         onSaveAgentRun(null);
       }
+    };
+
+    const hasIncomingGlobeWps =
+      initialWaypoints &&
+      initialWaypoints.items.length > 0 &&
+      handledGlobeWpsIdRef.current !== initialWaypoints.id;
+
+    if (hasIncomingGlobeWps && initialWaypoints) {
+      handledGlobeWpsIdRef.current = initialWaypoints.id;
+      const mappedWps: MissionWaypoint[] = [startWp];
+      let outOfBoundsCount = 0;
+      for (const gw of initialWaypoints.items.slice(0, MAX_WAYPOINTS - 1)) {
+        const cell = latLonToPatchCell(
+          landingSite.latDeg,
+          landingSite.lonDeg,
+          gw.latDeg,
+          gw.lonDeg,
+          patchGrid.size,
+          patchGrid.cellMeters
+        );
+        if (!cell) {
+          outOfBoundsCount++;
+          continue;
+        }
+        mappedWps.push(
+          createWaypointFromCell(
+            patchGrid,
+            cell,
+            landingSite.latDeg,
+            landingSite.lonDeg,
+            mappedWps.length,
+            { label: gw.label }
+          )
+        );
+      }
+      if (mappedWps.length >= 2) {
+        const multiRes = planMultiLegMission(patchGrid, mappedWps, {
+          maxSlopeDeg: forbiddenDeg,
+          avoidCraters,
+          rockMarginM,
+          mode: planningMode,
+          returnToStart: false,
+        });
+        setWaypoints(mappedWps);
+        setPlannedLegs(multiRes.legs);
+        onChangeGoal(mappedWps[1].cell);
+        setAgentPath(multiRes.combinedPath);
+        setAgentPhase(multiRes.allReachable ? 'done' : 'no_route');
+        setWaypointPanelOpen(true);
+      } else {
+        buildDefaultSingle();
+      }
+      if (outOfBoundsCount > 0) {
+        const spanKm = ((patchGrid.size * patchGrid.cellMeters) / 1000).toFixed(2);
+        setSafetyStopBanner(
+          `გლობუსზე არჩეული ${outOfBoundsCount} წერტილი სცდება აქტიური 3D რუკის ფარგლებს (${spanKm}×${spanKm} კმ) და არ დაემატა.`
+        );
+      } else {
+        setSafetyStopBanner(null);
+      }
+    } else if (!initialTaskRequest && !initialManualMode) {
+      const draft = loadMissionDraft();
+      const sameSite =
+        draft &&
+        Math.abs(draft.siteLatDeg - landingSite.latDeg) < 0.005 &&
+        Math.abs(draft.siteLonDeg - landingSite.lonDeg) < 0.005 &&
+        draft.waypoints.length >= 2;
+      if (sameSite && draft) {
+        const restoredWps = assignWaypointLetters(draft.waypoints);
+        const restoredPlan = planMultiLegMission(patchGrid, restoredWps, {
+          maxSlopeDeg: draft.constraints.maxSlopeDeg,
+          avoidCraters: draft.constraints.avoidCraters,
+          rockMarginM: draft.constraints.rockMarginM,
+          mode: draft.constraints.mode,
+          returnToStart: draft.returnToStart,
+        });
+        setWaypoints(restoredWps);
+        setReturnToStart(draft.returnToStart);
+        setFixedEndOptimization(draft.fixedEndOptimization);
+        setForbiddenDeg(draft.constraints.maxSlopeDeg);
+        setAvoidCraters(draft.constraints.avoidCraters);
+        setRockMarginM(draft.constraints.rockMarginM);
+        setPlanningMode(draft.constraints.mode);
+        setPlannedLegs(restoredPlan.legs);
+        onChangeGoal(restoredWps[1]?.cell ?? null);
+        setAgentPath(restoredPlan.combinedPath);
+        setAgentPhase(restoredPlan.allReachable ? 'done' : 'no_route');
+        if (draft.taskText) setTaskInput(draft.taskText);
+        if (draft.activePlan) {
+          setActivePlan(draft.activePlan);
+          setCycleStage(draft.cycleStage);
+        }
+        setSafetyStopBanner(null);
+      } else {
+        buildDefaultSingle();
+        setSafetyStopBanner(null);
+      }
     } else {
-      const fallback = Math.min(patchGrid.size - 4, startCell.x + 14);
-      onChangeGoal({ x: fallback, y: Math.max(4, startCell.y - 12) });
-      setAgentPath([]);
-      setAgentPhase('idle');
-      onSaveAgentRun(null);
+      buildDefaultSingle();
+      setSafetyStopBanner(null);
     }
+
     setAutoAgentActive(false);
+    setExecutionPaused(false);
+    setPointActionPending(null);
+    setActiveLegIndex(0);
+    setLegExecRecords([]);
+    setVisitedOrder(['A']);
+    setReplacingWaypointId(null);
     setAgentReport(null);
     setAgentError(null);
-    setSafetyStopBanner(null);
     setCollisions(0);
     setCollisionAlert(null);
     setGoalReached(false);
     setTrailCells([startCell]);
     trailSlopesRef.current = [];
     trailHeightsRef.current = [];
+    trackSamplesRef.current = [];
+    setActiveMissionId(createMissionId());
+    setMissionPhotos([]);
+    setActivePhotoSchedule([]);
+    setStorageError(null);
     steepestSlopeRef.current = 0;
     elapsedMsRef.current = 0;
     setElapsedMs(0);
     onSaveManualRun(null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [patchGrid]);
+
+  // Persist mid-plan multi-waypoint draft automatically
+  useEffect(() => {
+    if (!patchGrid || moonLoading) return;
+    if (cycleStage !== 'task' && cycleStage !== 'plan') return;
+    if (waypoints.length < 2) return;
+    saveMissionDraft({
+      version: 1,
+      savedAtIso: new Date().toISOString(),
+      siteLatDeg: landingSite.latDeg,
+      siteLonDeg: landingSite.lonDeg,
+      siteLabel: landingSite.label,
+      taskText: taskInput,
+      waypoints,
+      returnToStart,
+      fixedEndOptimization,
+      cycleStage,
+      constraints: {
+        maxSlopeDeg: forbiddenDeg,
+        avoidCraters,
+        rockMarginM,
+        mode: planningMode,
+      },
+      activePlan,
+    });
+  }, [
+    patchGrid,
+    moonLoading,
+    cycleStage,
+    waypoints,
+    returnToStart,
+    fixedEndOptimization,
+    forbiddenDeg,
+    avoidCraters,
+    rockMarginM,
+    planningMode,
+    taskInput,
+    activePlan,
+    landingSite.latDeg,
+    landingSite.lonDeg,
+    landingSite.label,
+  ]);
 
   // Mission elapsed timer
   useEffect(() => {
@@ -516,8 +805,74 @@ export function MissionScreen({
     return computeMissionPar(patchGrid, startCell, goal, forbiddenDeg);
   }, [patchGrid, startCell, goal, forbiddenDeg]);
 
+  const queuePhotoCapture = useCallback(
+    (trigger: PhotoTriggerKind = 'manual', label = 'მომხმარებლის კადრი') => {
+      setCaptureRequest({
+        id: Date.now() + Math.floor(Math.random() * 1000),
+        trigger,
+        label,
+      });
+    },
+    []
+  );
+
+  const handlePhotoCaptured = useCallback(
+    (photo: StoredMissionPhoto) => {
+      setMissionPhotos((prev) => [...prev, photo]);
+      setStorageError(null);
+      void savePhotoToMissionStore(photo, {
+        siteLabel: landingSite.label,
+        taskText:
+          planSnapshotRef.current?.taskText ||
+          taskInput.trim() ||
+          'ფოტო-დაკვირვების მისია',
+      })
+        .then(() => {
+          onMissionFolderChanged?.();
+        })
+        .catch((err) => {
+          setStorageError(
+            err instanceof Error
+              ? err.message
+              : 'ფოტოს შენახვა ბრაუზერის მეხსიერებაში ვერ მოხერხდა.'
+          );
+        });
+    },
+    [landingSite.label, taskInput, onMissionFolderChanged]
+  );
+
+  const handleDeletePhoto = useCallback(
+    (photoId: string) => {
+      setMissionPhotos((prev) => prev.filter((p) => p.id !== photoId));
+      void deletePhotoFromMissionStore(activeMissionId, photoId)
+        .then(() => {
+          onMissionFolderChanged?.();
+        })
+        .catch((err) => {
+          setStorageError(
+            err instanceof Error ? err.message : 'ფოტოს წაშლა ვერ მოხერხდა.'
+          );
+        });
+    },
+    [activeMissionId, onMissionFolderChanged]
+  );
+
   const handleRestartMission = useCallback(() => {
+    if (pointActionTimerRef.current !== null) {
+      window.clearInterval(pointActionTimerRef.current);
+      window.clearTimeout(pointActionTimerRef.current);
+      pointActionTimerRef.current = null;
+    }
+    clearMissionDraft();
     setAutoAgentActive(false);
+    setExecutionPaused(false);
+    setPointActionPending(null);
+    setActiveLegIndex(0);
+    setLegExecRecords([]);
+    setVisitedOrder(['A']);
+    advancingLegLockRef.current = false;
+    execFinalizedRef.current = false;
+    setMissionSessionNonce((n) => n + 1);
     setAgentReport(null);
     setSafetyStopBanner(null);
     setRestartSignal((n) => n + 1);
@@ -528,6 +883,11 @@ export function MissionScreen({
     setTrailCells([startCell]);
     trailSlopesRef.current = [];
     trailHeightsRef.current = [];
+    trackSamplesRef.current = [];
+    setActiveMissionId(createMissionId());
+    setMissionPhotos([]);
+    setActivePhotoSchedule([]);
+    setStorageError(null);
     steepestSlopeRef.current = 0;
     elapsedMsRef.current = 0;
     setElapsedMs(0);
@@ -541,7 +901,7 @@ export function MissionScreen({
     }
   }, [restartNonce, handleRestartMission]);
 
-  // Mission keyboard shortcuts: C (Camera Mode), R (Recover), O (Slope Overlay)
+  // Mission keyboard shortcuts: C (Camera Mode), V (Mast PiP), P (Photo Capture), R (Recover), O (Slope Overlay)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (paused) return;
@@ -555,8 +915,20 @@ export function MissionScreen({
       if (e.key === 'c' || e.key === 'C') {
         e.preventDefault();
         setCameraMode((m) =>
-          m === 'chase' ? 'cockpit' : m === 'cockpit' ? 'overhead' : 'chase'
+          m === 'chase'
+            ? 'mast'
+            : m === 'mast'
+              ? 'cockpit'
+              : m === 'cockpit'
+                ? 'overhead'
+                : 'chase'
         );
+      } else if (e.key === 'v' || e.key === 'V') {
+        e.preventDefault();
+        setPipEnabled((v) => !v);
+      } else if (e.key === 'p' || e.key === 'P') {
+        e.preventDefault();
+        queuePhotoCapture('manual', 'მომხმარებლის კადრი');
       } else if (e.key === 'r' || e.key === 'R') {
         e.preventDefault();
         setCollisionAlert(null);
@@ -568,7 +940,7 @@ export function MissionScreen({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [paused]);
+  }, [paused, queuePhotoCapture]);
 
   const handleComputeAStar = useCallback(async () => {
     if (!patchGrid || !goal || agentPhase === 'fetching') return;
@@ -729,6 +1101,17 @@ export function MissionScreen({
       };
 
       const activeRun = agentRun ?? manualRun;
+      const photosSummary: MissionPhotoSummary[] = missionPhotosRef.current.map((p) => ({
+        id: p.id,
+        sequence: p.sidecar.sequence,
+        timeUtc: p.sidecar.timeUtc,
+        latDeg: p.sidecar.latDeg,
+        lonDeg: p.sidecar.lonDeg,
+        heightMeters: p.sidecar.heightMeters,
+        slopeDeg: p.sidecar.slopeDeg,
+        trigger: p.sidecar.trigger,
+        label: p.sidecar.label,
+      }));
 
       try {
         const resp = await fetch('/api/agent', {
@@ -754,12 +1137,16 @@ export function MissionScreen({
               startCell,
               roverCell: currentRoverCell,
               goalCell: goal,
+              waypoints: waypointsRef.current,
+              returnToStart,
+              fixedEnd: fixedEndOptimization,
               drivingActive: false,
               collisions,
               replans: agentReport?.replans ?? 0,
               rocksAvoided: agentReport?.rocksAvoided ?? 0,
               craterRimsAvoided: agentReport?.craterRimsAvoided ?? 0,
               terrain: patchGrid,
+              photosSummary,
               lastRunSummary: activeRun
                 ? {
                     mode: activeRun.mode,
@@ -809,7 +1196,51 @@ export function MissionScreen({
             onChangeGoal(actions.goalCell);
             setGoalReached(false);
           }
-          if (actions.plannedRoute) {
+          if (Array.isArray(actions.photoSchedule)) {
+            setActivePhotoSchedule(actions.photoSchedule);
+          }
+          if (Array.isArray(actions.photoRequests) && actions.photoRequests.length > 0) {
+            const firstPhoto = actions.photoRequests[0];
+            queuePhotoCapture('agent', firstPhoto.label);
+            setRunEvents((prev) => [
+              ...prev.slice(-29),
+              {
+                tSec: 0,
+                kind: 'photo',
+                messageKa: `აგენტმა გადაიღო კადრი: ${firstPhoto.label}`,
+              },
+            ]);
+          }
+          if (actions.waypoints && actions.waypoints.length >= 1) {
+            const normWps = assignWaypointLetters(actions.waypoints);
+            setWaypoints(normWps);
+            if (typeof actions.returnToStart === 'boolean') {
+              setReturnToStart(actions.returnToStart);
+            }
+            if (actions.multiLegPlan) {
+              setPlannedLegs(actions.multiLegPlan.legs);
+              setAgentPath(
+                actions.plannedRoute?.path ??
+                  actions.multiLegPlan.legs.flatMap((l) => l.path)
+              );
+              setAgentPhase(actions.multiLegPlan.allReachable ? 'done' : 'no_route');
+              if (!actions.multiLegPlan.allReachable) {
+                setAgentError(
+                  `ეტაპი ${
+                    actions.multiLegPlan.legs[
+                      actions.multiLegPlan.unreachableLegIndex ?? 0
+                    ]?.fromLetter ?? '?'
+                  } → ${
+                    actions.multiLegPlan.legs[
+                      actions.multiLegPlan.unreachableLegIndex ?? 0
+                    ]?.toLetter ?? '?'
+                  } შეუძლებელია.`
+                );
+                setWaypointPanelOpen(true);
+              }
+            }
+          }
+          if (actions.plannedRoute && !actions.multiLegPlan) {
             if (actions.plannedRoute.found) {
               setAgentPath(actions.plannedRoute.path);
               setAgentPhase('done');
@@ -852,8 +1283,23 @@ export function MissionScreen({
           }
         }
 
-        if (data.plan) {
+        const isPhotoOrStatusOnlyCommand =
+          data.plan?.status === 'clarification' &&
+          (Boolean(actions?.photoRequests?.length) ||
+            Boolean(data.trace?.some((t) => t.toolName === 'list_photos' || t.toolName === 'take_photo')));
+
+        if (isPhotoOrStatusOnlyCommand) {
+          setActivePlan(null);
+          setCycleStage('task');
+          setAiDrawerOpen(true);
+        } else if (data.plan) {
           setActivePlan(data.plan);
+          if (Array.isArray(data.plan.legs) && data.plan.legs.length > 0) {
+            setPlannedLegs(data.plan.legs);
+          }
+          if (data.plan.optimization) {
+            setOptimizationResult(data.plan.optimization);
+          }
           setTaskInput(data.plan.taskText);
         }
       } catch (err) {
@@ -893,6 +1339,7 @@ export function MissionScreen({
       onChangeGoal,
       onSaveAgentRun,
       baseline,
+      queuePhotoCapture,
     ]
   );
 
@@ -941,7 +1388,16 @@ export function MissionScreen({
     ) => {
       if (execFinalizedRef.current || !patchGrid) return;
       execFinalizedRef.current = true;
+      advancingLegLockRef.current = false;
+      if (pointActionTimerRef.current !== null) {
+        window.clearInterval(pointActionTimerRef.current);
+        window.clearTimeout(pointActionTimerRef.current);
+        pointActionTimerRef.current = null;
+      }
+      clearMissionDraft();
       setAutoAgentActive(false);
+      setExecutionPaused(false);
+      setPointActionPending(null);
       setCycleStage('report');
       setReportGenerating(true);
 
@@ -954,8 +1410,55 @@ export function MissionScreen({
       const rep = reportOverride ?? agentReport;
       const actualDistKm = Math.max(rep?.actualDistanceKm ?? 0, telemetry.distanceKm);
       const totalCollisions = Math.max(collisions, rep?.collisions ?? 0);
+      const currentPhotos = missionPhotosRef.current;
+      const photosSummary: MissionPhotoSummary[] = currentPhotos.map((p) => ({
+        id: p.id,
+        sequence: p.sidecar.sequence,
+        timeUtc: p.sidecar.timeUtc,
+        latDeg: p.sidecar.latDeg,
+        lonDeg: p.sidecar.lonDeg,
+        heightMeters: p.sidecar.heightMeters,
+        slopeDeg: p.sidecar.slopeDeg,
+        trigger: p.sidecar.trigger,
+        label: p.sidecar.label,
+      }));
+      const trackSamples = trackSamplesRef.current.slice(-2400);
+
+      const finalizedLegs = legExecRecordsRef.current.map((rec, i) => {
+        if (rec.status === 'active') {
+          const curLegElapsed =
+            legStartedAtRef.current > 0
+              ? Math.max(0.1, Number(((Date.now() - legStartedAtRef.current) / 1000).toFixed(1)))
+              : finalElapsedSec;
+          return {
+            ...rec,
+            status: outcome === 'completed' ? ('completed' as const) : (outcome === 'stopped' ? ('stopped' as const) : ('failed' as const)),
+            actualDistanceKm: rep?.legActualDistanceKm ?? actualDistKm,
+            actualMaxSlopeDeg: Math.max(rec.actualMaxSlopeDeg, rep?.legMaxSlopeDeg ?? steepestSlopeRef.current),
+            collisions: rep?.legCollisions ?? totalCollisions,
+            replans: rep?.legReplans ?? rep?.replans ?? 0,
+            elapsedSec: curLegElapsed,
+            failureReason: outcome !== 'completed' ? failureReason : undefined,
+          };
+        }
+        return i === activeLegIndexRef.current && outcome !== 'completed' && !rec.failureReason
+          ? { ...rec, failureReason }
+          : rec;
+      });
+      setLegExecRecords(finalizedLegs);
+
+      const finalVisitedOrder = [...visitedOrderRef.current];
+      if (
+        outcome === 'completed' &&
+        finalizedLegs.length > 0 &&
+        finalVisitedOrder[finalVisitedOrder.length - 1] !==
+          finalizedLegs[finalizedLegs.length - 1].toLetter
+      ) {
+        finalVisitedOrder.push(finalizedLegs[finalizedLegs.length - 1].toLetter);
+      }
 
       const runLog: MissionRunLog = {
+        missionId: activeMissionId,
         taskText: plan?.taskText || taskInput || 'ავტონომიური მისია',
         siteLabel: landingSite.label,
         outcome,
@@ -970,12 +1473,19 @@ export function MissionScreen({
         replans: rep?.replans ?? 0,
         rocksAvoided: rep?.rocksAvoided ?? 0,
         craterRimsAvoided: rep?.craterRimsAvoided ?? 0,
+        photosCount: photosSummary.length,
+        photos: photosSummary,
+        trackSamples,
         planPath: plan?.path ?? agentPath,
         actualPath: trailCells.length > 0 ? trailCells : [startCell],
         gridSize: patchGrid.size,
         cellMeters: patchGrid.cellMeters,
         heights: patchGrid.heights,
         goalCell: plan?.goalCell ?? goal,
+        waypoints: waypointsRef.current.length > 0 ? waypointsRef.current : undefined,
+        legs: finalizedLegs.length > 0 ? finalizedLegs : undefined,
+        visitedOrder: finalVisitedOrder.length > 1 ? finalVisitedOrder : undefined,
+        returnToStart: returnToStartRef.current,
         events: runEventsRef.current,
       };
 
@@ -992,6 +1502,35 @@ export function MissionScreen({
           elapsedMs: finalElapsedSec * 1000,
         });
       }
+
+      const persistFolderAndFinish = async (finalRecord: MissionReportRecord) => {
+        const nowIso = new Date().toISOString();
+        try {
+          await upsertMissionFolder({
+            id: activeMissionId,
+            createdAtIso: finalRecord.createdAtIso,
+            updatedAtIso: nowIso,
+            siteLabel: runLog.siteLabel,
+            taskText: runLog.taskText,
+            report: finalRecord,
+            trackSamples,
+            photoSummaries: photosSummary,
+            photoCount: photosSummary.length,
+            waypoints: runLog.waypoints,
+            legs: runLog.legs,
+            visitedOrder: runLog.visitedOrder,
+            returnToStart: runLog.returnToStart,
+          });
+          onMissionFolderChanged?.();
+        } catch (err) {
+          setStorageError(
+            err instanceof Error
+              ? err.message
+              : 'მისიის ფოლდერის შენახვა ბრაუზერში ვერ მოხერხდა.'
+          );
+        }
+        onSaveMissionReport?.(finalRecord, currentPhotos);
+      };
 
       try {
         const resp = await fetch('/api/agent', {
@@ -1017,11 +1556,14 @@ export function MissionScreen({
               startCell,
               roverCell: startCell,
               goalCell: runLog.goalCell,
+              waypoints: waypointsRef.current,
+              returnToStart: returnToStartRef.current,
               drivingActive: false,
               collisions: totalCollisions,
               replans: runLog.replans,
               rocksAvoided: runLog.rocksAvoided,
               craterRimsAvoided: runLog.craterRimsAvoided,
+              photosSummary,
               terrain: patchGrid,
             },
             runLog,
@@ -1035,8 +1577,16 @@ export function MissionScreen({
           data.ok && data.report
             ? {
                 ...data.report,
+                missionId: activeMissionId,
+                photosCount: photosSummary.length,
+                photos: photosSummary,
+                trackSamples,
                 runLog: {
                   ...data.report.runLog,
+                  missionId: activeMissionId,
+                  photosCount: photosSummary.length,
+                  photos: photosSummary,
+                  trackSamples,
                   heights: patchGrid.heights,
                   planPath: runLog.planPath,
                   actualPath: runLog.actualPath,
@@ -1044,21 +1594,22 @@ export function MissionScreen({
                 },
               }
             : createReportRecord({ runLog, aiGenerated: false });
-        onSaveMissionReport?.(finalRecord);
+        await persistFolderAndFinish(finalRecord);
       } catch {
         const fallbackRecord = createReportRecord({
           runLog,
           aiGenerated: false,
           aiUnavailableReason: 'სერვერთან კავშირი გაწყდა',
         });
-        onSaveMissionReport?.(fallbackRecord);
+        await persistFolderAndFinish(fallbackRecord);
       } finally {
         setReportGenerating(false);
-        onOpenDebrief();
+        onOpenDebrief(currentPhotos);
       }
     },
     [
       patchGrid,
+      activeMissionId,
       agentReport,
       telemetry.distanceKm,
       telemetry.latDeg,
@@ -1083,34 +1634,306 @@ export function MissionScreen({
       planningMode,
       onSaveAgentRun,
       onSaveMissionReport,
+      onMissionFolderChanged,
       onOpenDebrief,
     ]
   );
 
+  const buildPlanFromMultiLeg = useCallback(
+    (
+      wps: MissionWaypoint[],
+      res: MultiLegPlanResult,
+      constraintsOverride?: {
+        maxSlopeDeg: number;
+        avoidCraters: boolean;
+        rockMarginM: number;
+        mode: PlanningMode;
+      },
+      opt?: WaypointOptimizationResult | null
+    ): MissionPlan => {
+      const c = constraintsOverride ?? {
+        maxSlopeDeg: forbiddenDeg,
+        avoidCraters,
+        rockMarginM,
+        mode: planningMode,
+      };
+      const chain = wps.map((w) => w.letter).join(' → ') + (returnToStart ? ' → A' : '');
+      const unsafeLeg =
+        res.unreachableLegIndex !== null ? res.legs[res.unreachableLegIndex] : undefined;
+      return {
+        status: res.allReachable ? 'ready' : 'refused',
+        taskText: taskInput.trim() || `მრავალწერტილიანი მარშრუტი (${chain})`,
+        goalLabel: chain,
+        goalCell: wps[wps.length - 1]?.cell ?? null,
+        constraints: c,
+        lengthKm: res.totalDistanceKm,
+        maxSlopeDeg: res.maxSlopeDeg,
+        estimatedRisk: res.overallRiskScore,
+        steps: res.legs.map((l) =>
+          l.found
+            ? `${l.fromLetter} → ${l.toLetter}: ${l.distanceKm.toFixed(2)} კმ (${l.maxSlopeDeg.toFixed(1)}°)`
+            : `${l.fromLetter} → ${l.toLetter}: შეუძლებელია`
+        ),
+        whatCouldGoWrong: res.allReachable
+          ? [
+              'ლოკალურად ქვებმა ან მცირე ფერდობებმა შეიძლება გამოიწვიოს 15 მ სენსორის გადაგეგმვა.',
+            ]
+          : [
+              unsafeLeg?.reason ||
+                'მინიმუმ ერთი ეტაპი არჩეულ შეზღუდვებში შეუძლებელია.',
+            ],
+        refusalReason: unsafeLeg
+          ? `${unsafeLeg.fromLetter} → ${unsafeLeg.toLetter}: ${
+              unsafeLeg.reason || 'უსაფრთხო გზა ვერ მოიძებნა.'
+            }`
+          : undefined,
+        path: res.combinedPath,
+        waypoints: wps,
+        legs: res.legs,
+        returnToStart,
+        optimization: opt ?? undefined,
+        totalEstimatedTimeSec: res.totalEstimatedTimeSec,
+        unreachableLegIndex: res.unreachableLegIndex,
+        agentSummary: res.allReachable
+          ? `მრავალწერტილიანი მისია (${chain}): ${res.totalDistanceKm.toFixed(2)} კმ, მაქს. დახრა ${res.maxSlopeDeg.toFixed(1)}°, რისკი ${res.overallRiskScore}/100.`
+          : unsafeLeg?.reason || 'მინიმუმ ერთი ეტაპი შეუძლებელია.',
+        trace: [],
+      };
+    },
+    [forbiddenDeg, avoidCraters, rockMarginM, planningMode, returnToStart, taskInput]
+  );
+
+  const replanWithWaypoints = useCallback(
+    (
+      nextWps: MissionWaypoint[],
+      overrides?: {
+        returnToStart?: boolean;
+        maxSlopeDeg?: number;
+        avoidCraters?: boolean;
+        rockMarginM?: number;
+        mode?: PlanningMode;
+        openPlanStage?: boolean;
+        optimization?: WaypointOptimizationResult | null;
+      }
+    ): MultiLegPlanResult | null => {
+      if (!patchGrid) return null;
+      const cleanWps = assignWaypointLetters(nextWps);
+      const rts = overrides?.returnToStart ?? returnToStart;
+      const maxS = overrides?.maxSlopeDeg ?? forbiddenDeg;
+      const avoidC = overrides?.avoidCraters ?? avoidCraters;
+      const rMargin = overrides?.rockMarginM ?? rockMarginM;
+      const mode = overrides?.mode ?? planningMode;
+
+      setWaypoints(cleanWps);
+      if (cleanWps.length < 2) {
+        setPlannedLegs([]);
+        setAgentPath([]);
+        setAgentPhase('idle');
+        setAgentError(null);
+        return null;
+      }
+
+      const res = planMultiLegMission(patchGrid, cleanWps, {
+        maxSlopeDeg: maxS,
+        avoidCraters: avoidC,
+        rockMarginM: rMargin,
+        mode,
+        returnToStart: rts,
+      });
+      setPlannedLegs(res.legs);
+      setAgentPath(res.combinedPath);
+      onChangeGoal(cleanWps[1]?.cell ?? null);
+      setGoalReached(false);
+
+      if (res.allReachable) {
+        setAgentPhase('done');
+        setAgentError(null);
+      } else {
+        setAgentPhase('no_route');
+        const bad = res.legs[res.unreachableLegIndex ?? 0];
+        setAgentError(
+          bad?.reason ||
+            `${bad?.fromLetter ?? ''} → ${bad?.toLetter ?? ''} ეტაპზე გზა ვერ მოიძებნა.`
+        );
+      }
+
+      if (overrides?.openPlanStage || cycleStage === 'plan') {
+        setActivePlan(
+          buildPlanFromMultiLeg(
+            cleanWps,
+            res,
+            {
+              maxSlopeDeg: maxS,
+              avoidCraters: avoidC,
+              rockMarginM: rMargin,
+              mode,
+            },
+            overrides?.optimization ?? optimizationResult
+          )
+        );
+        setCycleStage('plan');
+      }
+      return res;
+    },
+    [
+      patchGrid,
+      returnToStart,
+      forbiddenDeg,
+      avoidCraters,
+      rockMarginM,
+      planningMode,
+      onChangeGoal,
+      cycleStage,
+      buildPlanFromMultiLeg,
+      optimizationResult,
+    ]
+  );
+
+  const launchMultiLegExecution = useCallback(
+    (plan: MissionPlan, legsToRun: PlannedMissionLeg[]) => {
+      if (legsToRun.length === 0) return;
+      const firstUnreachable = legsToRun.find((l) => !l.found);
+      if (firstUnreachable) {
+        setSafetyStopBanner(
+          `ეტაპი ${firstUnreachable.fromLetter} → ${firstUnreachable.toLetter} შეუძლებელია — შეასწორეთ ან გამოტოვეთ გაშვებამდე.`
+        );
+        setWaypointPanelOpen(true);
+        return;
+      }
+
+      if (pointActionTimerRef.current !== null) {
+        window.clearInterval(pointActionTimerRef.current);
+        window.clearTimeout(pointActionTimerRef.current);
+        pointActionTimerRef.current = null;
+      }
+
+      execFinalizedRef.current = false;
+      advancingLegLockRef.current = false;
+      execStartedAtRef.current = Date.now();
+      legStartedAtRef.current = Date.now();
+
+      const firstLeg = legsToRun[0];
+      const wps = waypointsRef.current;
+      const firstDestWp = wps.find((w) => w.id === firstLeg.toId) ?? wps[1];
+
+      const initRecords: LegExecutionRecord[] = legsToRun.map((l, idx) => ({
+        legIndex: idx,
+        fromLetter: l.fromLetter,
+        toLetter: l.toLetter,
+        fromLabel: l.fromLabel,
+        toLabel: l.toLabel,
+        colorHex: l.colorHex,
+        status: idx === 0 ? 'active' : 'pending',
+        plannedDistanceKm: l.distanceKm,
+        actualDistanceKm: 0,
+        plannedMaxSlopeDeg: l.maxSlopeDeg,
+        actualMaxSlopeDeg: 0,
+        collisions: 0,
+        replans: 0,
+        elapsedSec: 0,
+        photosCount: 0,
+      }));
+
+      setPlannedLegs(legsToRun);
+      setActiveLegIndex(0);
+      setLegExecRecords(initRecords);
+      setVisitedOrder(['A']);
+      setExecutionPaused(false);
+      setPointActionPending(null);
+      setWaypointPanelOpen(false);
+      setAiDrawerOpen(false);
+      setControlsOpen(false);
+
+      setMissionSessionNonce((n) => n + 1);
+      setAgentPath(firstLeg.path);
+      setActivePhotoSchedule(plan.photoSchedule ?? []);
+      if (firstDestWp) {
+        onChangeGoal(firstDestWp.cell);
+      } else if (plan.goalCell) {
+        onChangeGoal(plan.goalCell);
+      }
+      setRestartSignal((n) => n + 1);
+      setCollisions(0);
+      setCollisionAlert(null);
+      setGoalReached(false);
+      setSafetyStopBanner(null);
+      setTrailCells([startCell]);
+      trailSlopesRef.current = [];
+      trailHeightsRef.current = [];
+      trackSamplesRef.current = [];
+      steepestSlopeRef.current = 0;
+      elapsedMsRef.current = 0;
+      setElapsedMs(0);
+      setRunEvents([
+        {
+          tSec: 0,
+          kind: 'start',
+          messageKa:
+            legsToRun.length > 1
+              ? `მისია დამტკიცდა (${legsToRun.length} ეტაპი) — იწყება ${firstLeg.fromLetter} → ${firstLeg.toLetter}`
+              : 'გეგმა დამტკიცდა — ავტონომიური მართვა იწყება',
+        },
+      ]);
+      setCycleStage('execute');
+      setAutoAgentActive(true);
+    },
+    [onChangeGoal, startCell]
+  );
+
   const handleApprovePlan = useCallback(() => {
-    if (!activePlan || activePlan.status !== 'ready' || activePlan.path.length < 2) return;
-    execFinalizedRef.current = false;
-    execStartedAtRef.current = Date.now();
-    setAgentPath(activePlan.path);
-    if (activePlan.goalCell) onChangeGoal(activePlan.goalCell);
-    setRestartSignal((n) => n + 1);
-    setCollisions(0);
-    setCollisionAlert(null);
-    setGoalReached(false);
-    setSafetyStopBanner(null);
-    setTrailCells([startCell]);
-    trailSlopesRef.current = [];
-    trailHeightsRef.current = [];
-    steepestSlopeRef.current = 0;
-    elapsedMsRef.current = 0;
-    setElapsedMs(0);
-    setRunEvents([{ tSec: 0, kind: 'start', messageKa: 'გეგმა დამტკიცდა — ავტონომიური მართვა იწყება' }]);
-    setCycleStage('execute');
-    setAutoAgentActive(true);
-  }, [activePlan, onChangeGoal, startCell]);
+    if (!activePlan || activePlan.status !== 'ready') return;
+    const planLegs =
+      activePlan.legs && activePlan.legs.length > 0
+        ? activePlan.legs
+        : plannedLegs.length > 0
+          ? plannedLegs
+          : activePlan.path.length >= 2 && patchGrid
+            ? planMultiLegMission(
+                patchGrid,
+                waypoints.length >= 2
+                  ? waypoints
+                  : [
+                      createStartWaypoint(
+                        patchGrid,
+                        startCell,
+                        landingSite.latDeg,
+                        landingSite.lonDeg
+                      ),
+                      createWaypointFromCell(
+                        patchGrid,
+                        activePlan.goalCell ??
+                          activePlan.path[activePlan.path.length - 1],
+                        landingSite.latDeg,
+                        landingSite.lonDeg,
+                        1
+                      ),
+                    ],
+                {
+                  maxSlopeDeg: activePlan.constraints.maxSlopeDeg,
+                  avoidCraters: activePlan.constraints.avoidCraters,
+                  rockMarginM: activePlan.constraints.rockMarginM,
+                  mode: activePlan.constraints.mode,
+                  returnToStart,
+                }
+              ).legs
+            : [];
+    if (planLegs.length === 0) return;
+    launchMultiLegExecution(activePlan, planLegs);
+  }, [
+    activePlan,
+    plannedLegs,
+    patchGrid,
+    waypoints,
+    startCell,
+    landingSite.latDeg,
+    landingSite.lonDeg,
+    returnToStart,
+    launchMultiLegExecution,
+  ]);
 
   const handleCancelPlan = useCallback(() => {
     agentAbortRef.current?.abort();
+    clearMissionDraft();
     setAutoAgentActive(false);
     setActivePlan(null);
     setEditingPlanPrompt(false);
@@ -1122,6 +1945,11 @@ export function MissionScreen({
     return () => {
       fetchAbortRef.current?.abort();
       agentAbortRef.current?.abort();
+      if (pointActionTimerRef.current !== null) {
+        window.clearInterval(pointActionTimerRef.current);
+        window.clearTimeout(pointActionTimerRef.current);
+        pointActionTimerRef.current = null;
+      }
     };
   }, []);
 
@@ -1171,7 +1999,7 @@ export function MissionScreen({
     if (!manualRun || trailCells.length > 1) {
       saveCurrentManualMetrics(goalReached);
     }
-    onOpenDebrief();
+    onOpenDebrief(missionPhotosRef.current);
   };
 
   const handleAgentStateChange = useCallback(
@@ -1204,76 +2032,453 @@ export function MissionScreen({
           collisions: report.collisions,
         });
       }
-      if (cycleStage === 'execute' && report.completed) {
-        void finalizeExecuteToReport('completed', undefined, report);
-      }
     },
-    [autoAgentActive, agentRun, onSaveAgentRun, cycleStage, finalizeExecuteToReport]
+    [autoAgentActive, agentRun, onSaveAgentRun]
   );
+
+  const advanceToLegIndex = useCallback(
+    (nextIdx: number) => {
+      if (!patchGrid) return;
+      const legs = plannedLegsRef.current;
+      const wps = waypointsRef.current;
+      if (nextIdx >= legs.length) {
+        advancingLegLockRef.current = false;
+        void finalizeExecuteToReport('completed');
+        return;
+      }
+
+      const nextLeg = legs[nextIdx];
+      const nextDestWp = wps.find((w) => w.id === nextLeg.toId) ?? wps[0];
+      const halfPatch = (patchGrid.size - 1) / 2;
+      const roverCellNow: Point = {
+        x: Math.max(
+          0,
+          Math.min(
+            patchGrid.size - 1,
+            Math.round(halfPatch + telemetry.eastM / patchGrid.cellMeters)
+          )
+        ),
+        y: Math.max(
+          0,
+          Math.min(
+            patchGrid.size - 1,
+            Math.round(halfPatch - telemetry.northM / patchGrid.cellMeters)
+          )
+        ),
+      };
+
+      const freshRes = findSafeRouteAStar(patchGrid, {
+        start: roverCellNow,
+        goal: nextDestWp.cell,
+        maxSlopeDeg: forbiddenDeg,
+        avoidCraters,
+        rockMarginM,
+        mode: planningMode,
+      });
+
+      if (!freshRes.found || freshRes.path.length === 0) {
+        const reason =
+          freshRes.reason ||
+          `ეტაპი ${nextLeg.fromLetter} → ${nextLeg.toLetter} მიმდინარე პოზიციიდან შეუძლებელია.`;
+        appendRunEvent('fail', reason);
+        setLegExecRecords((prev) =>
+          prev.map((r, i) =>
+            i === nextIdx ? { ...r, status: 'failed', failureReason: reason } : r
+          )
+        );
+        advancingLegLockRef.current = false;
+        void finalizeExecuteToReport('failed', reason);
+        return;
+      }
+
+      setPlannedLegs((prev) =>
+        prev.map((l, i) =>
+          i === nextIdx
+            ? {
+                ...l,
+                path: freshRes.path,
+                distanceKm: Math.round(freshRes.distanceKm * 1000) / 1000,
+                distanceMeters: Math.round(freshRes.distanceMeters),
+              }
+            : l
+        )
+      );
+      setLegExecRecords((prev) =>
+        prev.map((r, i) => (i === nextIdx ? { ...r, status: 'active' } : r))
+      );
+      legStartedAtRef.current = Date.now();
+      setActiveLegIndex(nextIdx);
+      setAgentPath(freshRes.path);
+      onChangeGoal(nextDestWp.cell);
+      setGoalReached(false);
+      setExecutionPaused(false);
+      setAutoAgentActive(true);
+      appendRunEvent(
+        'waypoint',
+        `იწყება ეტაპი ${nextLeg.fromLetter} → ${nextLeg.toLetter}`
+      );
+      advancingLegLockRef.current = false;
+    },
+    [
+      patchGrid,
+      telemetry.eastM,
+      telemetry.northM,
+      forbiddenDeg,
+      avoidCraters,
+      rockMarginM,
+      planningMode,
+      appendRunEvent,
+      finalizeExecuteToReport,
+      onChangeGoal,
+    ]
+  );
+
+  const handleMultiLegWaypointReached = useCallback(() => {
+    if (cycleStage !== 'execute') return;
+    if (execFinalizedRef.current || advancingLegLockRef.current) return;
+    const legs = plannedLegsRef.current;
+    const idx = activeLegIndexRef.current;
+
+    if (legs.length === 0 || idx >= legs.length) {
+      void finalizeExecuteToReport('completed');
+      return;
+    }
+
+    advancingLegLockRef.current = true;
+    const curLeg = legs[idx];
+    const destWp = waypointsRef.current.find((w) => w.id === curLeg.toId);
+    const legElapsedSec =
+      legStartedAtRef.current > 0
+        ? Math.max(0.1, Number(((Date.now() - legStartedAtRef.current) / 1000).toFixed(1)))
+        : 0.1;
+
+    setLegExecRecords((prev) =>
+      prev.map((r, i) =>
+        i === idx
+          ? {
+              ...r,
+              status: 'completed',
+              actualDistanceKm:
+                agentReport?.legActualDistanceKm ?? curLeg.distanceKm,
+              actualMaxSlopeDeg: Math.max(
+                r.actualMaxSlopeDeg,
+                agentReport?.legMaxSlopeDeg ?? telemetry.slopeDeg
+              ),
+              collisions: agentReport?.legCollisions ?? 0,
+              replans: agentReport?.legReplans ?? 0,
+              elapsedSec: legElapsedSec,
+            }
+          : r
+      )
+    );
+
+    setVisitedOrder((prev) => [...prev, curLeg.toLetter]);
+    appendRunEvent(
+      'waypoint',
+      `მივაღწიე ${curLeg.toLetter} წერტილს${destWp?.label ? ` (${destWp.label})` : ''}`
+    );
+
+    const action = !curLeg.isReturnLeg ? destWp?.action : 'none';
+    if (action === 'photo') {
+      setExecutionPaused(true);
+      setPointActionPending({
+        kind: 'photo',
+        letter: curLeg.toLetter,
+        label: destWp?.label ?? `წერტილი ${curLeg.toLetter}`,
+        remainingSec: 2,
+        legIndex: idx,
+      });
+      queuePhotoCapture(
+        'scheduled',
+        `წერტილი ${curLeg.toLetter}: ${destWp?.label ?? ''}`
+      );
+      setLegExecRecords((prev) =>
+        prev.map((r, i) =>
+          i === idx ? { ...r, photosCount: r.photosCount + 1 } : r
+        )
+      );
+      appendRunEvent('photo', `წერტილი ${curLeg.toLetter} · ფოტო გადაღებულია`);
+      pointActionTimerRef.current = window.setTimeout(() => {
+        pointActionTimerRef.current = null;
+        setPointActionPending(null);
+        advanceToLegIndex(idx + 1);
+      }, 1400);
+      return;
+    }
+
+    if (action === 'wait') {
+      const totalWait = Math.max(1, Math.min(60, destWp?.waitSec ?? 5));
+      setExecutionPaused(true);
+      setPointActionPending({
+        kind: 'wait',
+        letter: curLeg.toLetter,
+        label: destWp?.label ?? `წერტილი ${curLeg.toLetter}`,
+        remainingSec: totalWait,
+        legIndex: idx,
+      });
+      appendRunEvent(
+        'waypoint',
+        `წერტილი ${curLeg.toLetter} · მოცდა ${totalWait} წმ`
+      );
+      let remaining = totalWait;
+      pointActionTimerRef.current = window.setInterval(() => {
+        remaining -= 1;
+        if (remaining <= 0) {
+          if (pointActionTimerRef.current !== null) {
+            window.clearInterval(pointActionTimerRef.current);
+            pointActionTimerRef.current = null;
+          }
+          setPointActionPending(null);
+          appendRunEvent(
+            'waypoint',
+            `მოცდა დასრულდა (${curLeg.toLetter}) — გზა გრძელდება`
+          );
+          advanceToLegIndex(idx + 1);
+        } else {
+          setPointActionPending((cur) =>
+            cur ? { ...cur, remainingSec: remaining } : null
+          );
+        }
+      }, 1000);
+      return;
+    }
+
+    advanceToLegIndex(idx + 1);
+  }, [
+    cycleStage,
+    finalizeExecuteToReport,
+    agentReport,
+    telemetry.slopeDeg,
+    appendRunEvent,
+    queuePhotoCapture,
+    advanceToLegIndex,
+  ]);
+
+  const handleSkipActiveLeg = useCallback(() => {
+    if (cycleStage !== 'execute' || execFinalizedRef.current) return;
+    if (pointActionTimerRef.current !== null) {
+      window.clearInterval(pointActionTimerRef.current);
+      window.clearTimeout(pointActionTimerRef.current);
+      pointActionTimerRef.current = null;
+    }
+    setPointActionPending(null);
+    advancingLegLockRef.current = true;
+
+    const idx = activeLegIndexRef.current;
+    const curLeg = plannedLegsRef.current[idx];
+    if (curLeg) {
+      appendRunEvent(
+        'replan',
+        `გამოტოვდა ეტაპი ${curLeg.fromLetter} → ${curLeg.toLetter}`
+      );
+    }
+    setLegExecRecords((prev) =>
+      prev.map((r, i) =>
+        i === idx
+          ? {
+              ...r,
+              status: 'skipped',
+              failureReason: 'მომხმარებელმა გამოტოვა ეტაპი',
+            }
+          : r
+      )
+    );
+    advanceToLegIndex(idx + 1);
+  }, [cycleStage, appendRunEvent, advanceToLegIndex]);
+
+  const handleAbortAndReplan = useCallback(() => {
+    if (!patchGrid || cycleStage !== 'execute') return;
+    if (pointActionTimerRef.current !== null) {
+      window.clearInterval(pointActionTimerRef.current);
+      window.clearTimeout(pointActionTimerRef.current);
+      pointActionTimerRef.current = null;
+    }
+    setPointActionPending(null);
+    setAutoAgentActive(false);
+    setExecutionPaused(false);
+    advancingLegLockRef.current = false;
+
+    const halfPatch = (patchGrid.size - 1) / 2;
+    const roverCellNow: Point = {
+      x: Math.max(
+        0,
+        Math.min(
+          patchGrid.size - 1,
+          Math.round(halfPatch + telemetry.eastM / patchGrid.cellMeters)
+        )
+      ),
+      y: Math.max(
+        0,
+        Math.min(
+          patchGrid.size - 1,
+          Math.round(halfPatch - telemetry.northM / patchGrid.cellMeters)
+        )
+      ),
+    };
+
+    const newStart = createStartWaypoint(
+      patchGrid,
+      roverCellNow,
+      landingSite.latDeg,
+      landingSite.lonDeg,
+      'მიმდინარე პოზიცია'
+    );
+    const idx = activeLegIndexRef.current;
+    const remainingIds = new Set(
+      plannedLegsRef.current
+        .slice(idx)
+        .filter((l) => !l.isReturnLeg)
+        .map((l) => l.toId)
+    );
+    const remainingWps = waypointsRef.current.filter(
+      (w, wIdx) => wIdx > 0 && remainingIds.has(w.id)
+    );
+    const nextList = assignWaypointLetters([newStart, ...remainingWps]);
+    setCycleStage('plan');
+    replanWithWaypoints(nextList, { openPlanStage: true });
+    setWaypointPanelOpen(true);
+  }, [
+    patchGrid,
+    cycleStage,
+    telemetry.eastM,
+    telemetry.northM,
+    landingSite.latDeg,
+    landingSite.lonDeg,
+    replanWithWaypoints,
+  ]);
 
   const handleGoalPicked = useCallback(
     (pt: Point) => {
+      if (!patchGrid || cycleStage === 'execute') return;
+
+      // Relocate an existing waypoint if user clicked "წერტილის შეცვლა"
+      if (replacingWaypointId) {
+        const geo = cellToPatchLatLon(
+          landingSite.latDeg,
+          landingSite.lonDeg,
+          pt,
+          patchGrid.size,
+          patchGrid.cellMeters
+        );
+        const nextWps = waypointsRef.current.map((w) =>
+          w.id === replacingWaypointId
+            ? {
+                ...w,
+                cell: { x: pt.x, y: pt.y },
+                latDeg: Math.round(geo.latDeg * 10000) / 10000,
+                lonDeg: Math.round(geo.lonDeg * 10000) / 10000,
+              }
+            : w
+        );
+        setReplacingWaypointId(null);
+        setOptimizationResult(null);
+        replanWithWaypoints(nextWps);
+        return;
+      }
+
+      // If WaypointPanel is open OR mission already has 2+ points and panel was opened, append B..H up to MAX_WAYPOINTS
+      if (waypointPanelOpen || waypointsRef.current.length > 2) {
+        if (waypointsRef.current.length >= MAX_WAYPOINTS) {
+          setSafetyStopBanner(`მაქსიმუმ ${MAX_WAYPOINTS} წერტილი (A..H) დასაშვებია.`);
+          return;
+        }
+        const newWp = createWaypointFromCell(
+          patchGrid,
+          pt,
+          landingSite.latDeg,
+          landingSite.lonDeg,
+          waypointsRef.current.length
+        );
+        const nextWps = [...waypointsRef.current, newWp];
+        setOptimizationResult(null);
+        replanWithWaypoints(nextWps);
+        return;
+      }
+
+      // Standard single-goal pick (updates point B while keeping start A)
       onChangeGoal(pt);
       setGoalReached(false);
       setAutoAgentActive(false);
       setSafetyStopBanner(null);
-      if (patchGrid) {
-        const res = findSafeRouteAStar(
-          {
-            size: patchGrid.size,
-            cellMeters: patchGrid.cellMeters,
-            heights: patchGrid.heights,
-          },
-          {
-            start: startCell,
-            goal: pt,
-            maxSlopeDeg: forbiddenDeg,
-            avoidCraters,
-            rockMarginM,
-            mode: planningMode,
-          }
+      const startWp =
+        waypointsRef.current[0] ??
+        createStartWaypoint(
+          patchGrid,
+          startCell,
+          landingSite.latDeg,
+          landingSite.lonDeg
         );
-        if (res.found) {
-          setAgentPath(res.path);
-          setAgentPhase('done');
-          setAgentError(null);
-          const stepHeights = res.path.map(
-            (p) => patchGrid.heights[p.y * patchGrid.size + p.x]
-          );
-          onSaveAgentRun({
-            mode: 'agent',
-            completed: false,
-            found: true,
-            distanceKm: res.distanceKm,
-            globalDistanceKm: res.distanceKm,
-            localDetours: 0,
-            localDetourMeters: 0,
-            replans: 0,
-            rocksAvoided: 0,
-            craterRimsAvoided: res.craterRimsAvoided ?? 0,
-            riskScore: res.riskScore ?? 0,
-            uphillMeters: res.uphillMeters ?? 0,
-            collisions: 0,
-            steepestSlopeDeg: res.steepestSlopeDeg,
-            elapsedMs: 0,
-            path: res.path,
-            stepSlopesDeg: res.stepSlopesDeg,
-            stepHeights,
-            maxSlopeLimitDeg: forbiddenDeg,
-            exploredCount: res.exploredCount,
-            baseline,
-          });
-        } else {
-          setAgentPath([]);
-          setAgentPhase('no_route');
-          setAgentError(res.reason || 'მიზნამდე უსაფრთხო გზა არ მოიძებნა.');
-          onSaveAgentRun(null);
+      const destWp = createWaypointFromCell(
+        patchGrid,
+        pt,
+        landingSite.latDeg,
+        landingSite.lonDeg,
+        1,
+        { id: waypointsRef.current[1]?.id ?? 'wp_goal_1', label: 'წერტილი B' }
+      );
+      replanWithWaypoints([startWp, destWp]);
+
+      const res = findSafeRouteAStar(
+        {
+          size: patchGrid.size,
+          cellMeters: patchGrid.cellMeters,
+          heights: patchGrid.heights,
+        },
+        {
+          start: startCell,
+          goal: pt,
+          maxSlopeDeg: forbiddenDeg,
+          avoidCraters,
+          rockMarginM,
+          mode: planningMode,
         }
+      );
+      if (res.found) {
+        setAgentPath(res.path);
+        setAgentPhase('done');
+        setAgentError(null);
+        const stepHeights = res.path.map(
+          (p) => patchGrid.heights[p.y * patchGrid.size + p.x]
+        );
+        onSaveAgentRun({
+          mode: 'agent',
+          completed: false,
+          found: true,
+          distanceKm: res.distanceKm,
+          globalDistanceKm: res.distanceKm,
+          localDetours: 0,
+          localDetourMeters: 0,
+          replans: 0,
+          rocksAvoided: 0,
+          craterRimsAvoided: res.craterRimsAvoided ?? 0,
+          riskScore: res.riskScore ?? 0,
+          uphillMeters: res.uphillMeters ?? 0,
+          collisions: 0,
+          steepestSlopeDeg: res.steepestSlopeDeg,
+          elapsedMs: 0,
+          path: res.path,
+          stepSlopesDeg: res.stepSlopesDeg,
+          stepHeights,
+          maxSlopeLimitDeg: forbiddenDeg,
+          exploredCount: res.exploredCount,
+          baseline,
+        });
+      } else {
+        setAgentPath([]);
+        setAgentPhase('no_route');
+        setAgentError(res.reason || 'მიზნამდე უსაფრთხო გზა არ მოიძებნა.');
+        onSaveAgentRun(null);
       }
     },
     [
-      onChangeGoal,
       patchGrid,
+      cycleStage,
+      replacingWaypointId,
+      waypointPanelOpen,
+      landingSite.latDeg,
+      landingSite.lonDeg,
+      replanWithWaypoints,
+      onChangeGoal,
       startCell,
       forbiddenDeg,
       avoidCraters,
@@ -1397,9 +2602,21 @@ export function MissionScreen({
       <MissionDrive3DView
         surfaceContext={surfaceContext}
         patchGrid={patchGrid}
+        activeMissionId={activeMissionId}
+        siteLabel={landingSite.label}
+        inSouthPole80m={siteStartsInSouthPole80m}
         goalCell={goal}
         agentPath={agentPath}
+        waypoints={waypoints}
+        plannedLegs={plannedLegs}
+        activeLegIndex={activeLegIndex}
+        missionSessionNonce={missionSessionNonce}
+        pauseExecution={executionPaused}
         cameraMode={cameraMode}
+        pipEnabled={pipEnabled}
+        onTogglePip={() => setPipEnabled((v) => !v)}
+        captureRequest={captureRequest}
+        photoSchedule={cycleStage === 'execute' ? activePhotoSchedule : []}
         showSlopeOverlay={showSlopeOverlay}
         illustrativeDetailEnabled={illustrativeDetailEnabled}
         rockAbundance={rockAbundance}
@@ -1430,6 +2647,13 @@ export function MissionScreen({
         onSensorUpdate={setSensorScan}
         onPerceptionUpdate={setPerception}
         onPickGoalCell={handleGoalPicked}
+        onPhotoCaptured={handlePhotoCaptured}
+        onPhotoError={(msg) => setStorageError(msg)}
+        onTrackSample={(sample) => {
+          if (trackSamplesRef.current.length < 2400) {
+            trackSamplesRef.current.push(sample);
+          }
+        }}
         onAgentReplanned={(newPath, replanCount) => {
           setAgentPath(newPath);
           setAgentReport((prev) =>
@@ -1466,10 +2690,11 @@ export function MissionScreen({
           trailHeightsRef.current.push(elevMeters);
         }}
         onGoalReached={() => {
-          setGoalReached(true);
-          saveCurrentManualMetrics(true);
           if (cycleStage === 'execute') {
-            void finalizeExecuteToReport('completed');
+            handleMultiLegWaypointReached();
+          } else {
+            setGoalReached(true);
+            saveCurrentManualMetrics(true);
           }
         }}
       />
@@ -1636,7 +2861,60 @@ export function MissionScreen({
                   <div className="text-[10px] text-[#8C8A86] flex flex-wrap gap-x-3 gap-y-0.5 font-mono">
                     <span>კრატერის არიდება: {activePlan.constraints.avoidCraters ? 'კი' : 'არა'}</span>
                     <span>ქვების მარჟა: {activePlan.constraints.rockMarginM.toFixed(1)} მ</span>
+                    {activePlan.totalEstimatedTimeSec !== undefined && activePlan.totalEstimatedTimeSec > 0 && (
+                      <span>სავარაუდო დრო: ~{formatDurationKa(activePlan.totalEstimatedTimeSec)}</span>
+                    )}
+                    {activePlan.photoSchedule && activePlan.photoSchedule.length > 0 && (
+                      <span className="text-[#5FD0C5]">
+                        ფოტო-გრაფიკი: {activePlan.photoSchedule.length} წესი
+                      </span>
+                    )}
                   </div>
+
+                  {activePlan.legs && activePlan.legs.length > 0 && (
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-[10px] text-[#8C8A86] uppercase tracking-wider">
+                        <span>ეტაპები ({activePlan.legs.length})</span>
+                        <button
+                          type="button"
+                          onClick={() => setWaypointPanelOpen(true)}
+                          className="text-[#F2A541] hover:underline cursor-pointer normal-case"
+                        >
+                          წერტილების რედაქტირება
+                        </button>
+                      </div>
+                      <div className="space-y-1 max-h-28 overflow-y-auto">
+                        {activePlan.legs.map((leg) => (
+                          <div
+                            key={`${leg.index}_${leg.fromId}_${leg.toId}`}
+                            className={`flex items-center justify-between gap-2 px-2 py-1 border text-[10px] font-mono ${
+                              leg.found
+                                ? 'border-[#8C8A86]/25 bg-[#080C15] text-[#E8EEF5]'
+                                : 'border-[#E5533D] bg-[#E5533D]/10 text-[#E5533D]'
+                            }`}
+                          >
+                            <span className="inline-flex items-center gap-1.5">
+                              <span
+                                className="inline-block w-2 h-2 shrink-0"
+                                style={{ backgroundColor: leg.colorHex }}
+                              />
+                              <span>
+                                {leg.fromLetter} → {leg.toLetter}
+                              </span>
+                            </span>
+                            {leg.found ? (
+                              <span className="tabular-nums text-[#8C8A86]">
+                                {leg.distanceKm.toFixed(2)} კმ · {leg.maxSlopeDeg.toFixed(1)}° ·{' '}
+                                {formatDurationKa(leg.estimatedTimeSec)}
+                              </span>
+                            ) : (
+                              <span>შეუძლებელია</span>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
 
                   {activePlan.status === 'ready' && activePlan.steps.length > 0 && (
                     <div className="space-y-1">
@@ -1738,94 +3016,194 @@ export function MissionScreen({
             </div>
           )}
 
-          {/* EXECUTE STAGE LIVE TELEMETRY & ANNOUNCEMENTS PANEL */}
-          {cycleStage === 'execute' && (
-            <div className="pointer-events-auto bg-[#05070D]/95 border border-[#5FD0C5]/60 p-3 space-y-2 text-xs">
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-mono text-[11px] uppercase tracking-wider text-[#5FD0C5]">
-                  EXECUTE · ავტონომიური სვლა
-                </span>
-                <span className="font-mono tabular-nums text-[11px] text-[#E8EEF5]">
-                  {agentReport?.progressPct ?? 0}%
-                </span>
-              </div>
-
-              <div className="w-full h-1 bg-[#8C8A86]/25 overflow-hidden">
-                <div
-                  className="h-full bg-[#5FD0C5] transition-all duration-150"
-                  style={{ width: `${Math.max(3, agentReport?.progressPct ?? 0)}%` }}
-                />
-              </div>
-
-              {activePlan && activePlan.steps.length > 0 && (() => {
-                const pct = agentReport?.progressPct ?? 0;
-                const stepIdx = Math.min(
-                  activePlan.steps.length - 1,
-                  Math.floor((pct / 100) * activePlan.steps.length)
-                );
-                return (
-                  <p className="text-[11px] text-[#E8EEF5]">
-                    <span className="font-mono text-[#F2A541]">
-                      ნაბიჯი {stepIdx + 1}/{activePlan.steps.length}:
-                    </span>{' '}
-                    {activePlan.steps[stepIdx]}
-                  </p>
-                );
-              })()}
-
-              <div className="grid grid-cols-3 gap-2 font-mono tabular-nums text-[10px] sm:text-[11px] border-y border-[#8C8A86]/20 py-1.5">
-                <div>
-                  <span className="text-[#8C8A86] block font-sans text-[9px]">სიჩქარე / დახრა</span>
-                  <span>
-                    {Math.abs(telemetry.speedMps).toFixed(1)} მ/წმ · {telemetry.slopeDeg.toFixed(1)}°
+          {/* EXECUTE STAGE LIVE TELEMETRY, MULTI-LEG HUD & MID-EXECUTION CONTROLS */}
+          {cycleStage === 'execute' && (() => {
+            const totalLegs = Math.max(1, plannedLegs.length);
+            const activeLeg = plannedLegs[activeLegIndex];
+            const legPct = agentReport?.legProgressPct ?? agentReport?.progressPct ?? 0;
+            const totalPlannedKm = plannedLegs.reduce(
+              (s, l) => s + (l.found ? l.distanceKm : 0),
+              0
+            );
+            const completedLegsKm = legExecRecords.reduce(
+              (s, r) => s + (r.status === 'completed' || r.status === 'skipped' ? r.plannedDistanceKm : 0),
+              0
+            );
+            const activeLegKmDone = activeLeg ? (activeLeg.distanceKm * legPct) / 100 : 0;
+            const overallPct =
+              plannedLegs.length > 0
+                ? Math.min(
+                    100,
+                    Math.round(
+                      ((completedLegsKm + activeLegKmDone) /
+                        Math.max(0.01, totalPlannedKm)) *
+                        100
+                    )
+                  )
+                : legPct;
+            const remainingKm = Math.max(
+              0,
+              totalPlannedKm - (completedLegsKm + activeLegKmDone)
+            );
+            return (
+              <div className="pointer-events-auto bg-[#05070D]/95 border border-[#5FD0C5]/60 p-3 space-y-2 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-mono text-[11px] uppercase tracking-wider text-[#5FD0C5]">
+                    {activeLeg
+                      ? `ეტაპი ${activeLegIndex + 1}/${totalLegs}: ${activeLeg.fromLetter} → ${activeLeg.toLetter}`
+                      : 'EXECUTE · ავტონომიური სვლა'}
+                  </span>
+                  <span className="font-mono tabular-nums text-[11px] text-[#E8EEF5]">
+                    {overallPct}%
                   </span>
                 </div>
-                <div>
-                  <span className="text-[#8C8A86] block font-sans text-[9px]">სენსორი / გეგმვა</span>
-                  <span>
-                    {sensorScan.detections.length} აღმოჩ. · {agentReport?.replans ?? 0} გადაგ.
-                  </span>
-                </div>
-                <div>
-                  <span className="text-[#8C8A86] block font-sans text-[9px]">შეჯახება</span>
-                  <span className={collisions > 0 ? 'text-[#E5533D]' : 'text-[#5FD0C5]'}>
-                    {collisions}
-                  </span>
-                </div>
-              </div>
 
-              {runEvents.length > 0 && (
-                <div className="space-y-0.5 max-h-20 overflow-y-auto text-[10px] font-mono">
-                  {runEvents.slice(-4).map((ev, idx) => (
-                    <p
-                      key={`${ev.tSec}_${idx}`}
-                      className={
-                        ev.kind === 'collision' || ev.kind === 'fail'
-                          ? 'text-[#E5533D]'
-                          : ev.kind === 'crater' || ev.kind === 'rock' || ev.kind === 'replan'
-                            ? 'text-[#F2A541]'
-                            : 'text-[#E8EEF5]/90'
-                      }
-                    >
-                      [{ev.tSec.toFixed(1)}წმ] {ev.messageKa}
+                {/* Overall mission progress bar */}
+                <div className="space-y-1">
+                  <div className="w-full h-1.5 bg-[#8C8A86]/25 overflow-hidden">
+                    <div
+                      className="h-full bg-[#5FD0C5] transition-all duration-150"
+                      style={{ width: `${Math.max(3, overallPct)}%` }}
+                    />
+                  </div>
+                  {plannedLegs.length > 1 && (
+                    <div className="flex items-center justify-between text-[10px] font-mono text-[#8C8A86]">
+                      <span>მიმდინარე ეტაპი: {legPct}%</span>
+                      <span>დარჩა: {remainingKm.toFixed(2)} კმ</span>
+                    </div>
+                  )}
+                </div>
+
+                {pointActionPending && (
+                  <div className="border border-[#F2A541] bg-[#F2A541]/12 px-2 py-1.5 text-[11px] font-mono text-[#F2A541]">
+                    {pointActionPending.kind === 'photo'
+                      ? `წერტილი ${pointActionPending.letter}: ანძის ფოტოს გადაღება...`
+                      : `წერტილი ${pointActionPending.letter}: მოცდა (${pointActionPending.remainingSec} წმ)`}
+                  </div>
+                )}
+
+                {activePlan && activePlan.steps.length > 0 && (() => {
+                  const pct = overallPct;
+                  const stepIdx = Math.min(
+                    activePlan.steps.length - 1,
+                    Math.floor((pct / 100) * activePlan.steps.length)
+                  );
+                  return (
+                    <p className="text-[11px] text-[#E8EEF5]">
+                      <span className="font-mono text-[#F2A541]">
+                        ნაბიჯი {stepIdx + 1}/{activePlan.steps.length}:
+                      </span>{' '}
+                      {activePlan.steps[stepIdx]}
                     </p>
-                  ))}
-                </div>
-              )}
+                  );
+                })()}
 
-              <button
-                type="button"
-                onClick={() => {
-                  appendRunEvent('stop', 'მომხმარებელმა შეაჩერა მისია');
-                  void finalizeExecuteToReport('stopped');
-                }}
-                className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 border border-[#E5533D] bg-[#E5533D]/15 text-[#E5533D] text-xs font-semibold hover:bg-[#E5533D]/25 cursor-pointer"
-              >
-                <Square className="w-3 h-3" aria-hidden="true" />
-                <span>გაჩერება</span>
-              </button>
-            </div>
-          )}
+                <div className="grid grid-cols-3 gap-2 font-mono tabular-nums text-[10px] sm:text-[11px] border-y border-[#8C8A86]/20 py-1.5">
+                  <div>
+                    <span className="text-[#8C8A86] block font-sans text-[9px]">სიჩქარე / დახრა</span>
+                    <span>
+                      {Math.abs(telemetry.speedMps).toFixed(1)} მ/წმ · {telemetry.slopeDeg.toFixed(1)}°
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-[#8C8A86] block font-sans text-[9px]">სენსორი / გეგმვა</span>
+                    <span>
+                      {sensorScan.detections.length} აღმოჩ. · {agentReport?.replans ?? 0} გადაგ.
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-[#8C8A86] block font-sans text-[9px]">შეჯახება</span>
+                    <span className={collisions > 0 ? 'text-[#E5533D]' : 'text-[#5FD0C5]'}>
+                      {collisions}
+                    </span>
+                  </div>
+                </div>
+
+                {runEvents.length > 0 && (
+                  <div className="space-y-0.5 max-h-20 overflow-y-auto text-[10px] font-mono">
+                    {runEvents.slice(-4).map((ev, idx) => (
+                      <p
+                        key={`${ev.tSec}_${idx}`}
+                        className={
+                          ev.kind === 'collision' || ev.kind === 'fail'
+                            ? 'text-[#E5533D]'
+                            : ev.kind === 'crater' || ev.kind === 'rock' || ev.kind === 'replan'
+                              ? 'text-[#F2A541]'
+                              : ev.kind === 'waypoint' || ev.kind === 'photo'
+                                ? 'text-[#5FD0C5]'
+                                : 'text-[#E8EEF5]/90'
+                        }
+                      >
+                        [{ev.tSec.toFixed(1)}წმ] {ev.messageKa}
+                      </p>
+                    ))}
+                  </div>
+                )}
+
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    disabled={Boolean(pointActionPending)}
+                    onClick={() => {
+                      setExecutionPaused((p) => {
+                        const next = !p;
+                        appendRunEvent(
+                          'stop',
+                          next ? 'სვლა დროებით შეჩერდა (პაუზა)' : 'სვლა გაგრძელდა'
+                        );
+                        return next;
+                      });
+                    }}
+                    className="inline-flex items-center justify-center gap-1 px-2 py-1.5 border border-[#F2A541]/60 text-[#F2A541] text-[11px] font-semibold hover:bg-[#F2A541]/15 disabled:opacity-45 cursor-pointer"
+                  >
+                    {executionPaused ? (
+                      <>
+                        <Play className="w-3 h-3" aria-hidden="true" />
+                        <span>გაგრძელება</span>
+                      </>
+                    ) : (
+                      <>
+                        <Pause className="w-3 h-3" aria-hidden="true" />
+                        <span>პაუზა</span>
+                      </>
+                    )}
+                  </button>
+
+                  {plannedLegs.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={handleSkipActiveLeg}
+                      className="inline-flex items-center justify-center gap-1 px-2 py-1.5 border border-[#5FD0C5]/60 text-[#5FD0C5] text-[11px] font-semibold hover:bg-[#5FD0C5]/15 cursor-pointer"
+                    >
+                      <SkipForward className="w-3 h-3" aria-hidden="true" />
+                      <span>ეტაპის გამოტოვება</span>
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={handleAbortAndReplan}
+                    className="inline-flex items-center justify-center gap-1 px-2 py-1.5 border border-[#8C8A86]/50 text-[#E8EEF5] text-[11px] font-semibold hover:border-[#F2A541] hover:text-[#F2A541] cursor-pointer"
+                  >
+                    <RotateCcw className="w-3 h-3" aria-hidden="true" />
+                    <span>გადაგეგმვა</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      appendRunEvent('stop', 'მომხმარებელმა შეაჩერა მისია');
+                      void finalizeExecuteToReport('stopped');
+                    }}
+                    className="inline-flex items-center justify-center gap-1 px-2 py-1.5 border border-[#E5533D] bg-[#E5533D]/15 text-[#E5533D] text-[11px] font-semibold hover:bg-[#E5533D]/25 cursor-pointer"
+                  >
+                    <Square className="w-3 h-3" aria-hidden="true" />
+                    <span>გაჩერება</span>
+                  </button>
+                </div>
+              </div>
+            );
+          })()}
 
           {reportGenerating && (
             <div className="pointer-events-auto bg-[#05070D]/95 border border-[#F2A541]/60 px-3 py-2 text-xs text-[#F2A541] font-mono">
@@ -1872,6 +3250,23 @@ export function MissionScreen({
               <button
                 type="button"
                 onClick={() => setSafetyStopBanner(null)}
+                className="text-[#8C8A86] hover:text-[#E8EEF5] cursor-pointer"
+                aria-label="დახურვა"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
+          {storageError && (
+            <div
+              role="alert"
+              className="pointer-events-auto bg-[#05070D]/95 border border-[#E5533D] px-2.5 py-2 text-[11px] text-[#E5533D] flex items-start justify-between gap-2"
+            >
+              <span>{storageError}</span>
+              <button
+                type="button"
+                onClick={() => setStorageError(null)}
                 className="text-[#8C8A86] hover:text-[#E8EEF5] cursor-pointer"
                 aria-label="დახურვა"
               >
@@ -1999,13 +3394,19 @@ export function MissionScreen({
             </span>
           </div>
 
-          {/* Camera Mode, Slope Overlay & Illustrative Detail Toggles */}
-          <div className="pointer-events-auto flex flex-wrap justify-end items-center gap-1 sm:gap-1.5 max-w-[172px] sm:max-w-none">
+          {/* Camera Mode, PiP, Slope Overlay & Illustrative Detail Toggles */}
+          <div className="pointer-events-auto flex flex-wrap justify-end items-center gap-1 sm:gap-1.5 max-w-[178px] sm:max-w-none">
             <button
               type="button"
               onClick={() =>
                 setCameraMode((m) =>
-                  m === 'chase' ? 'cockpit' : m === 'cockpit' ? 'overhead' : 'chase'
+                  m === 'chase'
+                    ? 'mast'
+                    : m === 'mast'
+                      ? 'cockpit'
+                      : m === 'cockpit'
+                        ? 'overhead'
+                        : 'chase'
                 )
               }
               className="inline-flex items-center gap-1 px-1.5 sm:px-2.5 py-1 sm:py-1.5 bg-[#05070D]/90 border border-[#8C8A86]/35 text-[10px] sm:text-[11px] text-[#E8EEF5] hover:border-[#F2A541] rounded-sm cursor-pointer"
@@ -2014,6 +3415,22 @@ export function MissionScreen({
               <Camera className="w-3 sm:w-3.5 h-3 sm:h-3.5 text-[#F2A541]" aria-hidden="true" />
               <span>{CAMERA_MODE_LABELS[cameraMode]}</span>
               <span className="hidden sm:inline">[C]</span>
+            </button>
+
+            <button
+              type="button"
+              aria-pressed={pipEnabled}
+              onClick={() => setPipEnabled((v) => !v)}
+              className={`inline-flex items-center gap-1 px-1.5 sm:px-2 py-1 sm:py-1.5 bg-[#05070D]/90 border text-[10px] sm:text-[11px] rounded-sm cursor-pointer ${
+                pipEnabled
+                  ? 'border-[#5FD0C5]/65 text-[#5FD0C5]'
+                  : 'border-[#8C8A86]/35 text-[#8C8A86] hover:text-[#E8EEF5]'
+              }`}
+              title="ანძის კამერის PiP ჩვენება/დამალვა [V]"
+            >
+              <PictureInPicture2 className="w-3 sm:w-3.5 h-3 sm:h-3.5" aria-hidden="true" />
+              <span>PiP</span>
+              <span className="hidden sm:inline">[V]</span>
             </button>
 
             <button
@@ -2073,6 +3490,9 @@ export function MissionScreen({
             goalCell={goal}
             trailCells={trailCells}
             agentPath={agentPath}
+            waypoints={waypoints}
+            plannedLegs={plannedLegs}
+            activeLegIndex={activeLegIndex}
             cautionDeg={cautionDeg}
             forbiddenDeg={forbiddenDeg}
             showSlopeOverlay={showSlopeOverlay}
@@ -2095,8 +3515,170 @@ export function MissionScreen({
         </div>
       </div>
 
-      {/* BOTTOM CONTROL DOCK + AI TASK CONSOLE + COLLAPSIBLE SIMULATION SLIDERS */}
+      {/* BOTTOM CONTROL DOCK + GALLERY DRAWER + AI TASK CONSOLE + COLLAPSIBLE SIMULATION SLIDERS */}
       <div className="pointer-events-none absolute bottom-2 left-2.5 right-2.5 z-20 flex flex-col items-center">
+        {/* Multi-Waypoint Route Builder Drawer */}
+        {waypointPanelOpen && (
+          <WaypointPanel
+            waypoints={waypoints}
+            plannedLegs={plannedLegs}
+            grid={patchGrid}
+            landingLatDeg={landingSite.latDeg}
+            landingLonDeg={landingSite.lonDeg}
+            maxSlopeDeg={forbiddenDeg}
+            avoidCraters={avoidCraters}
+            rockMarginM={rockMarginM}
+            planningMode={planningMode}
+            returnToStart={returnToStart}
+            fixedEndOptimization={fixedEndOptimization}
+            optimizationResult={optimizationResult}
+            replacingWaypointId={replacingWaypointId}
+            canApprovePlan={
+              waypoints.length >= 2 &&
+              plannedLegs.length > 0 &&
+              plannedLegs.every((l) => l.found) &&
+              cycleStage !== 'execute'
+            }
+            onToggleReturnToStart={(val) => {
+              setReturnToStart(val);
+              setOptimizationResult(null);
+              replanWithWaypoints(waypoints, { returnToStart: val });
+            }}
+            onToggleFixedEnd={setFixedEndOptimization}
+            onReorderWaypoints={(orderedIds) => {
+              setOptimizationResult(null);
+              replanWithWaypoints(reorderWaypoints(waypoints, orderedIds));
+            }}
+            onMoveWaypoint={(index, direction) => {
+              setOptimizationResult(null);
+              replanWithWaypoints(moveWaypoint(waypoints, index, direction));
+            }}
+            onRenameWaypoint={(id, label) => {
+              setWaypoints((prev) =>
+                prev.map((w) => (w.id === id ? { ...w, label } : w))
+              );
+            }}
+            onDeleteWaypoint={(id) => {
+              setOptimizationResult(null);
+              replanWithWaypoints(removeWaypointById(waypoints, id));
+            }}
+            onSetWaypointAction={(id, action, waitSec) => {
+              const updated = waypoints.map((w) =>
+                w.id === id
+                  ? {
+                      ...w,
+                      action,
+                      waitSec: action === 'wait' ? waitSec ?? w.waitSec ?? 5 : undefined,
+                    }
+                  : w
+              );
+              replanWithWaypoints(updated);
+            }}
+            onAddByLatLon={(latDeg, lonDeg, label) => {
+              if (waypoints.length >= MAX_WAYPOINTS) {
+                return `მაქსიმუმ ${MAX_WAYPOINTS} წერტილი (A..H) დასაშვებია.`;
+              }
+              const cell = latLonToPatchCell(
+                landingSite.latDeg,
+                landingSite.lonDeg,
+                latDeg,
+                lonDeg,
+                patchGrid.size,
+                patchGrid.cellMeters
+              );
+              if (!cell) {
+                const spanKm = ((patchGrid.size * patchGrid.cellMeters) / 1000).toFixed(2);
+                return `კოორდინატები სცდება აქტიური ლოკალური რუკის ფარგლებს (${spanKm}×${spanKm} კმ).`;
+              }
+              const newWp = createWaypointFromCell(
+                patchGrid,
+                cell,
+                landingSite.latDeg,
+                landingSite.lonDeg,
+                waypoints.length,
+                { label }
+              );
+              setOptimizationResult(null);
+              replanWithWaypoints([...waypoints, newWp]);
+              return null;
+            }}
+            onStartReplaceWaypoint={setReplacingWaypointId}
+            onOptimizeOrder={() => {
+              const out = optimizeWaypointOrder(patchGrid, waypoints, {
+                maxSlopeDeg: forbiddenDeg,
+                avoidCraters,
+                rockMarginM,
+                mode: planningMode,
+                fixedEnd: fixedEndOptimization,
+                returnToStart,
+              });
+              setOptimizationResult(out.optimization);
+              replanWithWaypoints(out.orderedWaypoints, {
+                optimization: out.optimization,
+              });
+            }}
+            onPlanMission={() => {
+              replanWithWaypoints(waypoints, { openPlanStage: true });
+            }}
+            onApproveMission={() => {
+              const res = replanWithWaypoints(waypoints, { openPlanStage: true });
+              if (res && res.allReachable) {
+                const built = buildPlanFromMultiLeg(waypoints, res);
+                setActivePlan(built);
+                launchMultiLegExecution(built, res.legs);
+              }
+            }}
+            onRelaxSlope={(nextSlopeDeg) => {
+              setForbiddenDeg(nextSlopeDeg);
+              replanWithWaypoints(waypoints, { maxSlopeDeg: nextSlopeDeg });
+            }}
+            onDisableCraterAvoidance={() => {
+              setAvoidCraters(false);
+              replanWithWaypoints(waypoints, { avoidCraters: false });
+            }}
+            onSkipWaypoint={(wpId) => {
+              setOptimizationResult(null);
+              replanWithWaypoints(removeWaypointById(waypoints, wpId));
+            }}
+            onInsertDetour={(beforeWpId, detour) => {
+              const idx = waypoints.findIndex((w) => w.id === beforeWpId);
+              if (idx <= 0 || waypoints.length >= MAX_WAYPOINTS) return;
+              const detourWp = createWaypointFromCell(
+                patchGrid,
+                detour.cell,
+                landingSite.latDeg,
+                landingSite.lonDeg,
+                idx,
+                { label: detour.label }
+              );
+              const next = [
+                ...waypoints.slice(0, idx),
+                detourWp,
+                ...waypoints.slice(idx),
+              ];
+              setOptimizationResult(null);
+              replanWithWaypoints(next);
+            }}
+            onClose={() => {
+              setWaypointPanelOpen(false);
+              setReplacingWaypointId(null);
+            }}
+          />
+        )}
+
+        {/* Rover Mast Camera Gallery Drawer */}
+        {galleryOpen && (
+          <div className="pointer-events-auto mb-1.5 w-[min(100%,860px)] bg-[#05070D]/95 border border-[#F2A541]/50 p-3 sm:p-4">
+            <PhotoGalleryPanel
+              photos={missionPhotos}
+              onDeletePhoto={handleDeletePhoto}
+              onCapturePhoto={() => queuePhotoCapture('manual', 'მომხმარებლის კადრი')}
+              compact
+              onCloseDrawer={() => setGalleryOpen(false)}
+            />
+          </div>
+        )}
+
         {/* AI Georgian Task & Tool Trace Drawer */}
         {aiDrawerOpen && (
           <div className="pointer-events-auto mb-1.5 w-[min(100%,760px)] max-h-[55dvh] overflow-y-auto bg-[#05070D]/95 border border-[#5FD0C5]/45 p-3 space-y-2.5 text-xs">
@@ -2444,10 +4026,35 @@ export function MissionScreen({
 
           <button
             type="button"
+            aria-expanded={waypointPanelOpen}
+            onClick={() => {
+              setWaypointPanelOpen((v) => !v);
+              setAiDrawerOpen(false);
+              setControlsOpen(false);
+              setGalleryOpen(false);
+            }}
+            className={`inline-flex items-center gap-1 sm:gap-1.5 px-2 sm:px-2.5 py-1 border text-[11px] sm:text-xs font-semibold rounded-sm cursor-pointer ${
+              waypointPanelOpen
+                ? 'border-[#F2A541] bg-[#F2A541]/18 text-[#F2A541]'
+                : 'border-[#F2A541]/55 text-[#F2A541] hover:bg-[#F2A541]/10'
+            }`}
+            title="მრავალწერტილიანი მარშრუტის პანელი (A..H)"
+          >
+            <Route className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>მარშრუტი</span>
+            <span className="font-mono tabular-nums text-[10px] text-[#E8EEF5]">
+              ({waypoints.length})
+            </span>
+          </button>
+
+          <button
+            type="button"
             aria-expanded={aiDrawerOpen}
             onClick={() => {
               setAiDrawerOpen((v) => !v);
+              setWaypointPanelOpen(false);
               setControlsOpen(false);
+              setGalleryOpen(false);
             }}
             className={`inline-flex items-center gap-1 sm:gap-1.5 px-2 sm:px-3 py-1 border text-[11px] sm:text-xs font-semibold rounded-sm cursor-pointer ${
               aiDrawerOpen
@@ -2492,30 +4099,66 @@ export function MissionScreen({
 
           <button
             type="button"
-            onClick={handleOpenDebriefWithSync}
-            className="inline-flex items-center gap-1 sm:gap-1.5 px-2 sm:px-2.5 py-1 border border-[#8C8A86]/45 text-[#E8EEF5] text-[11px] sm:text-xs rounded-sm hover:border-[#5FD0C5] hover:text-[#5FD0C5] cursor-pointer"
+            onClick={() => queuePhotoCapture('manual', 'მომხმარებლის კადრი')}
+            className="inline-flex items-center gap-1 px-2 sm:px-2.5 py-1 border border-[#F2A541]/65 text-[#F2A541] text-[11px] sm:text-xs font-semibold rounded-sm hover:bg-[#F2A541] hover:text-[#05070D] cursor-pointer"
+            title="სრული ხარისხის კადრის გადაღება ანძის კამერით [P]"
           >
-            <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
-            <span>შედარება</span>
+            <Camera className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>ფოტო</span>
+            <span className="hidden sm:inline font-mono">[P]</span>
           </button>
 
           <button
             type="button"
-            onClick={handleRestartMission}
-            className="inline-flex items-center gap-1 px-2 sm:px-2.5 py-1 border border-[#8C8A86]/35 text-[11px] sm:text-xs text-[#E8EEF5] hover:border-[#E8EEF5] rounded-sm cursor-pointer"
-            title="მისიის თავიდან დაწყება"
-          >
-            <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
-            <span className="hidden sm:inline">თავიდან</span>
-          </button>
+            aria-expanded={galleryOpen}
+              onClick={() => {
+                setGalleryOpen((v) => !v);
+                setWaypointPanelOpen(false);
+                setAiDrawerOpen(false);
+                setControlsOpen(false);
+              }}
+              className={`inline-flex items-center gap-1 px-2 sm:px-2.5 py-1 border text-[11px] sm:text-xs rounded-sm cursor-pointer ${
+                galleryOpen
+                  ? 'border-[#F2A541] bg-[#F2A541]/15 text-[#F2A541]'
+                  : 'border-[#8C8A86]/45 text-[#E8EEF5] hover:border-[#F2A541] hover:text-[#F2A541]'
+              }`}
+              title="გადაღებული ფოტოების გალერეა"
+            >
+              <Images className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>გალერეა</span>
+              <span className="font-mono tabular-nums text-[#5FD0C5]">
+                ({missionPhotos.length})
+              </span>
+            </button>
 
-          <button
-            type="button"
-            aria-expanded={controlsOpen}
-            onClick={() => {
-              setControlsOpen((v) => !v);
-              setAiDrawerOpen(false);
-            }}
+            <button
+              type="button"
+              onClick={handleOpenDebriefWithSync}
+              className="inline-flex items-center gap-1 sm:gap-1.5 px-2 sm:px-2.5 py-1 border border-[#8C8A86]/45 text-[#E8EEF5] text-[11px] sm:text-xs rounded-sm hover:border-[#5FD0C5] hover:text-[#5FD0C5] cursor-pointer"
+            >
+              <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>შედარება</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleRestartMission}
+              className="inline-flex items-center gap-1 px-2 sm:px-2.5 py-1 border border-[#8C8A86]/35 text-[11px] sm:text-xs text-[#E8EEF5] hover:border-[#E8EEF5] rounded-sm cursor-pointer"
+              title="მისიის თავიდან დაწყება"
+            >
+              <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+              <span className="hidden sm:inline">თავიდან</span>
+            </button>
+
+            <button
+              type="button"
+              aria-expanded={controlsOpen}
+              onClick={() => {
+                setControlsOpen((v) => !v);
+                setWaypointPanelOpen(false);
+                setAiDrawerOpen(false);
+                setGalleryOpen(false);
+              }}
             className={`inline-flex items-center gap-1 px-2 sm:px-2.5 py-1 border text-[11px] sm:text-xs rounded-sm cursor-pointer ${
               controlsOpen
                 ? 'border-[#F2A541] text-[#F2A541]'

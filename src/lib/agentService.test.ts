@@ -391,3 +391,289 @@ test('phase=report falls back cleanly when key is missing and never fakes succes
   assert.match(reportRes.report?.statisticalRocksNote ?? '', /სტატისტიკური/);
 });
 
+test('supports take_photo, schedule_photos, and list_photos tools in PLAN and REPORT phases', async () => {
+  resetAgentRateLimits();
+  let turn = 0;
+  const mockPhotoAgent: InteractionLikeClient = {
+    async createInteraction() {
+      turn++;
+      if (turn === 1) {
+        return {
+          id: 'ph_1',
+          steps: [
+            {
+              type: 'function_call',
+              id: 'sp_1',
+              name: 'schedule_photos',
+              arguments: { mode: 'at_features', features: ['crater_edge', 'rock'], label: 'გზის კვლევა' },
+            },
+            {
+              type: 'function_call',
+              id: 'sp_2',
+              name: 'schedule_photos',
+              arguments: { mode: 'every_km', everyKm: 0.5 },
+            },
+            {
+              type: 'function_call',
+              id: 'sg_1',
+              name: 'set_goal',
+              arguments: { feature: 'ბორცვი' },
+            },
+          ],
+        };
+      }
+      if (turn === 2) {
+        return {
+          id: 'ph_2',
+          steps: [
+            { type: 'function_call', id: 'pr_1', name: 'plan_route', arguments: {} },
+            { type: 'function_call', id: 'tp_1', name: 'take_photo', arguments: { label: 'სტარტის ხედი' } },
+            { type: 'function_call', id: 'lp_1', name: 'list_photos', arguments: {} },
+          ],
+        };
+      }
+      return {
+        id: 'ph_3',
+        output_text: 'მარშრუტი და ფოტო-გრაფიკი მზადაა. ყველა კადრი სიმულაციური 3D რენდერია.',
+      };
+    },
+  };
+
+  const base = makeBaseBody('წადი ბორცვთან და გზაში კრატერებთან გადაიღე ფოტოები');
+  const res = await runAutonomousAgent(
+    {
+      ...base,
+      phase: 'plan',
+      roverState: {
+        ...base.roverState,
+        photosSummary: [
+          {
+            id: 'photo_001',
+            sequence: 1,
+            timeUtc: '2026-12-17 08:00:00 UTC',
+            latDeg: -89.45,
+            lonDeg: -137.3,
+            heightMeters: -1200,
+            slopeDeg: 2.4,
+            trigger: 'manual',
+            label: 'საწყისი კადრი',
+          },
+        ],
+      },
+    },
+    { ip: '10.0.0.21', apiKey: 'test-key', client: mockPhotoAgent }
+  );
+
+  assert.equal(res.status, 200);
+  assert.equal(res.ok, true);
+  assert.equal(res.actions?.photoSchedule?.length, 2);
+  assert.equal(res.actions?.photoSchedule?.[0].mode, 'at_features');
+  assert.equal(res.actions?.photoSchedule?.[1].everyKm, 0.5);
+  assert.equal(res.actions?.photoRequests?.[0].label, 'სტარტის ხედი');
+  assert.equal(res.plan?.photoSchedule?.length, 2);
+  assert.ok(res.plan?.steps.some((s) => s.includes('ფოტოგადაღება')));
+
+  const listTrace = res.trace?.find((t) => t.toolName === 'list_photos');
+  assert.equal(listTrace?.ok, true);
+  assert.equal(listTrace?.result.count, 1);
+
+  // Verify REPORT phase includes exact photo count & simulation disclosure
+  const reportRes = await runAutonomousAgent(
+    {
+      ...base,
+      phase: 'report',
+      runLog: {
+        missionId: 'mis_test_photos',
+        taskText: 'ბორცვის კვლევა ფოტოებით',
+        siteLabel: 'Site01 ტესტი',
+        outcome: 'completed',
+        planDistanceKm: 0.25,
+        actualDistanceKm: 0.26,
+        planMaxSlopeDeg: 11,
+        actualMaxSlopeDeg: 12,
+        maxSlopeLimitDeg: 22,
+        elapsedSec: 18,
+        collisions: 0,
+        replans: 0,
+        rocksAvoided: 2,
+        craterRimsAvoided: 1,
+        photosCount: 2,
+        photos: [
+          {
+            id: 'p1',
+            sequence: 1,
+            timeUtc: '2026-12-17 08:01:00 UTC',
+            latDeg: -89.451,
+            lonDeg: -137.302,
+            heightMeters: -1201,
+            slopeDeg: 3.1,
+            trigger: 'scheduled',
+            label: 'კრატერის კიდე',
+          },
+          {
+            id: 'p2',
+            sequence: 2,
+            timeUtc: '2026-12-17 08:02:00 UTC',
+            latDeg: -89.454,
+            lonDeg: -137.308,
+            heightMeters: -1195,
+            slopeDeg: 6.2,
+            trigger: 'manual',
+            label: 'ბორცვი',
+          },
+        ],
+        planPath: [{ x: 7, y: 7 }, { x: 11, y: 3 }],
+        actualPath: [{ x: 7, y: 7 }, { x: 11, y: 3 }],
+        gridSize: 15,
+        cellMeters: 20,
+        heights: base.roverState.terrain.heights,
+        goalCell: { x: 11, y: 3 },
+        events: [],
+      },
+    },
+    { ip: '10.0.0.22', apiKey: '' }
+  );
+
+  assert.equal(reportRes.status, 200);
+  assert.equal(reportRes.report?.photosCount, 2);
+  assert.match(reportRes.report?.agentReportText ?? '', /ფოტოები: 2 კადრი/);
+  assert.match(reportRes.report?.agentReportText ?? '', /სიმულაცია: 3D სცენის კადრი, არა ნამდვილი ფოტო/);
+});
+
+test('multi-waypoint tools (add_waypoint -> set_point_action -> optimize_order -> plan_mission) build verified plan and block unsafe start_mission', async () => {
+  resetAgentRateLimits();
+  let turn = 0;
+  const mockMultiClient: InteractionLikeClient = {
+    async createInteraction() {
+      turn++;
+      if (turn === 1) {
+        return {
+          id: 'mw_1',
+          steps: [
+            {
+              type: 'function_call',
+              id: 'aw1',
+              name: 'add_waypoint',
+              arguments: { cellX: 12, cellY: 7, label: 'შორი ბორცვი' },
+            },
+            {
+              type: 'function_call',
+              id: 'aw2',
+              name: 'add_waypoint',
+              arguments: { cellX: 8, cellY: 7, label: 'ახლო ვაკე', action: 'photo' },
+            },
+            {
+              type: 'function_call',
+              id: 'aw3',
+              name: 'add_waypoint',
+              arguments: { cellX: 13, cellY: 9, label: 'სადგური D' },
+            },
+          ],
+        };
+      }
+      if (turn === 2) {
+        return {
+          id: 'mw_2',
+          steps: [
+            {
+              type: 'function_call',
+              id: 'spa1',
+              name: 'set_point_action',
+              arguments: { id: 'D', action: 'wait', waitSec: 6 },
+            },
+            {
+              type: 'function_call',
+              id: 'opt1',
+              name: 'optimize_order',
+              arguments: { mode: 'balanced', fixedEnd: false, returnToStart: true },
+            },
+            {
+              type: 'function_call',
+              id: 'pm1',
+              name: 'plan_mission',
+              arguments: { returnToStart: true },
+            },
+            {
+              type: 'function_call',
+              id: 'sm1',
+              name: 'start_mission',
+              arguments: {},
+            },
+          ],
+        };
+      }
+      return {
+        id: 'mw_3',
+        output_text: 'მრავალწერტილიანი მისია A→B→C→D→A დაგეგმილია; გადალაგებით დაზოგილია მანძილი დადასტურებული A* ღირებულებით.',
+      };
+    },
+  };
+
+  const base = makeBaseBody('A-დან B-ზე, მერე C-ზე, D-ზე 6 წმ მოცდა და A-ში დაბრუნდი ოპტიმალური რიგით');
+  const planRes = await runAutonomousAgent(
+    { ...base, phase: 'plan' },
+    { ip: '10.0.0.31', apiKey: 'test-key', client: mockMultiClient }
+  );
+
+  assert.equal(planRes.status, 200);
+  assert.equal(planRes.ok, true);
+  assert.equal(planRes.actions?.driveCommand, 'none');
+  assert.equal(planRes.plan?.status, 'ready');
+  assert.equal(planRes.plan?.waypoints?.length, 4);
+  assert.equal(planRes.plan?.legs?.length, 4); // A->B, B->C, C->D, D->A
+  assert.equal(planRes.plan?.returnToStart, true);
+  assert.ok(planRes.plan?.optimization);
+
+  const blockedStart = planRes.trace?.find((t) => t.toolName === 'start_mission');
+  assert.equal(blockedStart?.ok, false);
+
+  // Now verify start_mission also refuses to drive if a leg goes to the impassable cliff at (2,2)
+  let unsafeTurn = 0;
+  const mockUnsafeMulti: InteractionLikeClient = {
+    async createInteraction() {
+      unsafeTurn++;
+      if (unsafeTurn === 1) {
+        return {
+          id: 'umw_1',
+          steps: [
+            {
+              type: 'function_call',
+              id: 'uaw1',
+              name: 'add_waypoint',
+              arguments: { cellX: 2, cellY: 2, label: 'კლდე B' },
+            },
+            {
+              type: 'function_call',
+              id: 'upm1',
+              name: 'plan_mission',
+              arguments: { returnToStart: false },
+            },
+            {
+              type: 'function_call',
+              id: 'usm1',
+              name: 'start_mission',
+              arguments: {},
+            },
+          ],
+        };
+      }
+      return {
+        id: 'umw_2',
+        output_text: 'ეტაპი A→B კლდის გამო შეუძლებელია, მისია არ დაიწყო.',
+      };
+    },
+  };
+
+  const unsafeRes = await runAutonomousAgent(
+    { ...base, phase: 'execute' },
+    { ip: '10.0.0.32', apiKey: 'test-key', client: mockUnsafeMulti }
+  );
+  assert.equal(unsafeRes.status, 200);
+  assert.equal(unsafeRes.actions?.driveCommand, 'none');
+  assert.equal(unsafeRes.actions?.multiLegPlan?.allReachable, false);
+  const refusedStart = unsafeRes.trace?.find((t) => t.toolName === 'start_mission');
+  assert.equal(refusedStart?.ok, false);
+});
+
+
+

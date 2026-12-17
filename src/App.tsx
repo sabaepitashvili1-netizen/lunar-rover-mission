@@ -10,10 +10,17 @@ import type { Point } from './lib/astar.ts';
 import { lunarAudio } from './lib/audio.ts';
 import { LANDING_PRESETS, type LandingSite } from './lib/lunarTerrain3d.ts';
 import {
-  clearMissionReports,
-  loadMissionReports,
-  saveMissionReport,
-} from './lib/missionHistory.ts';
+  clearAllMissionFolders,
+  deleteMissionFolder,
+  deletePhotoFromMissionStore,
+  estimateMissionStorageQuota,
+  getMissionFolder,
+  getMissionPhotos,
+  listMissionFolders,
+  migrateLegacyReportsToIndexedDb,
+  type MissionFolderRecord,
+  type StorageQuotaStatus,
+} from './lib/missionStore.ts';
 import {
   hasSeenGuide,
   loadSettings,
@@ -22,8 +29,14 @@ import {
   type AppSettings,
 } from './lib/settings.ts';
 import { validateTerrainJson, type TerrainData } from './lib/terrain.ts';
-import type { MissionReportRecord, RunMetrics, ScreenId } from './types/mission.ts';
+import type {
+  MissionReportRecord,
+  RunMetrics,
+  ScreenId,
+  StoredMissionPhoto,
+} from './types/mission.ts';
 import { createInitialSkySettings, type SkySettingsState } from './types/sky.ts';
+import type { QueuedGlobeWaypoint } from './components/IntroMoonScreen.tsx';
 
 const IntroMoonScreen = lazy(() => import('./components/IntroMoonScreen.tsx'));
 
@@ -64,14 +77,40 @@ export default function App() {
     id: number;
     text: string;
   } | null>(null);
+  const [pendingWaypoints, setPendingWaypoints] = useState<{
+    id: number;
+    items: QueuedGlobeWaypoint[];
+  } | null>(null);
   const [manualModeRequested, setManualModeRequested] = useState(false);
-  const [missionHistory, setMissionHistory] = useState<MissionReportRecord[]>(() =>
-    loadMissionReports()
-  );
+  const [missionFolders, setMissionFolders] = useState<MissionFolderRecord[]>([]);
+  const [historyLoading, setHistoryLoading] = useState(true);
+  const [storageQuota, setStorageQuota] = useState<StorageQuotaStatus | null>(null);
+  const [storageError, setStorageError] = useState<string | null>(null);
   const [activeReport, setActiveReport] = useState<MissionReportRecord | null>(null);
+  const [debriefPhotos, setDebriefPhotos] = useState<StoredMissionPhoto[]>([]);
   const [skySettings, setSkySettings] = useState<SkySettingsState>(() =>
     createInitialSkySettings()
   );
+
+  const refreshMissionHistory = useCallback(async () => {
+    try {
+      const [folders, quota] = await Promise.all([
+        listMissionFolders(),
+        estimateMissionStorageQuota(),
+      ]);
+      setMissionFolders(folders);
+      setStorageQuota(quota);
+      setStorageError(null);
+    } catch (err) {
+      setStorageError(
+        err instanceof Error
+          ? err.message
+          : 'მისიების ისტორიის ჩატვირთვა ვერ მოხერხდა.'
+      );
+    } finally {
+      setHistoryLoading(false);
+    }
+  }, []);
 
   const fetchTerrain = useCallback(async () => {
     setTerrainLoading(true);
@@ -123,10 +162,14 @@ export default function App() {
 
   useEffect(() => {
     void fetchTerrain();
+    void (async () => {
+      await migrateLegacyReportsToIndexedDb();
+      await refreshMissionHistory();
+    })();
     return () => {
       lunarAudio.dispose();
     };
-  }, [fetchTerrain]);
+  }, [fetchTerrain, refreshMissionHistory]);
 
   const navigateTo = useCallback((nextScreen: ScreenId, suppressGuide = false) => {
     setScreen(nextScreen);
@@ -193,21 +236,109 @@ export default function App() {
     setAudioEnabled(next);
   }, []);
 
-  const handleSaveMissionReport = useCallback((record: MissionReportRecord) => {
-    const updated = saveMissionReport(record);
-    setMissionHistory(updated);
-    setActiveReport(record);
+  const handleSaveMissionReport = useCallback(
+    (record: MissionReportRecord, photos: StoredMissionPhoto[] = []) => {
+      setActiveReport(record);
+      setDebriefPhotos(photos);
+      void refreshMissionHistory();
+    },
+    [refreshMissionHistory]
+  );
+
+  const handleOpenFolder = useCallback(async (folder: MissionFolderRecord) => {
+    try {
+      const [freshFolder, photos] = await Promise.all([
+        getMissionFolder(folder.id),
+        getMissionPhotos(folder.id),
+      ]);
+      const target = freshFolder ?? folder;
+      setActiveReport(target.report);
+      setDebriefPhotos(photos);
+      if (!target.report) {
+        setManualRun(null);
+        setAgentRun(null);
+      }
+      setScreen('debrief');
+    } catch (err) {
+      setStorageError(
+        err instanceof Error
+          ? err.message
+          : 'მისიის ფოლდერის გახსნა ვერ მოხერხდა.'
+      );
+    }
   }, []);
 
+  const handleDeleteFolder = useCallback(
+    async (missionId: string) => {
+      try {
+        await deleteMissionFolder(missionId);
+        if (activeReport?.missionId === missionId || activeReport?.runLog.missionId === missionId) {
+          setActiveReport(null);
+          setDebriefPhotos([]);
+        }
+        await refreshMissionHistory();
+      } catch (err) {
+        setStorageError(
+          err instanceof Error ? err.message : 'მისიის წაშლა ვერ მოხერხდა.'
+        );
+      }
+    },
+    [activeReport, refreshMissionHistory]
+  );
+
   const handleClearHistory = useCallback(() => {
-    clearMissionReports();
-    setMissionHistory([]);
-  }, []);
+    void clearAllMissionFolders()
+      .then(() => {
+        setMissionFolders([]);
+        setDebriefPhotos([]);
+        return refreshMissionHistory();
+      })
+      .catch((err) => {
+        setStorageError(
+          err instanceof Error ? err.message : 'ისტორიის გასუფთავება ვერ მოხერხდა.'
+        );
+      });
+  }, [refreshMissionHistory]);
+
+  const handleDeleteDebriefPhoto = useCallback(
+    (photoId: string) => {
+      const targetPhoto = debriefPhotos.find((p) => p.id === photoId);
+      const missionId =
+        targetPhoto?.missionId ||
+        activeReport?.missionId ||
+        activeReport?.runLog.missionId;
+      setDebriefPhotos((prev) => prev.filter((p) => p.id !== photoId));
+      setActiveReport((prev) => {
+        if (!prev) return prev;
+        const nextPhotos = (prev.photos ?? prev.runLog.photos ?? []).filter(
+          (p) => p.id !== photoId
+        );
+        return {
+          ...prev,
+          photos: nextPhotos,
+          photosCount: nextPhotos.length,
+          runLog: {
+            ...prev.runLog,
+            photos: nextPhotos,
+            photosCount: nextPhotos.length,
+          },
+        };
+      });
+      if (missionId) {
+        void deletePhotoFromMissionStore(missionId, photoId).then(() =>
+          refreshMissionHistory()
+        );
+      }
+    },
+    [debriefPhotos, activeReport, refreshMissionHistory]
+  );
 
   const handleStartNewMission = useCallback(() => {
     setPendingTaskRequest(null);
+    setPendingWaypoints(null);
     setManualModeRequested(false);
     setActiveReport(null);
+    setDebriefPhotos([]);
     setScreen('intro');
   }, []);
 
@@ -278,30 +409,42 @@ export default function App() {
                 onSelectSite={setLandingSite}
                 playIntroOnMount={!introFinished}
                 onIntroFinished={() => setIntroFinished(true)}
-                onLandAtSite={(site) => {
+                onLandAtSite={(site, wps) => {
                   setLandingSite(site);
                   setManualRun(null);
                   setAgentRun(null);
                   setActiveReport(null);
+                  setDebriefPhotos([]);
                   setPendingTaskRequest(null);
+                  setPendingWaypoints(
+                    wps && wps.length > 0 ? { id: Date.now(), items: wps } : null
+                  );
                   setManualModeRequested(false);
                   navigateTo('mission');
                 }}
-                onStartTaskPlan={(taskText, site) => {
+                onStartTaskPlan={(taskText, site, wps) => {
                   setLandingSite(site);
                   setManualRun(null);
                   setAgentRun(null);
                   setActiveReport(null);
+                  setDebriefPhotos([]);
                   setManualModeRequested(false);
+                  setPendingWaypoints(
+                    wps && wps.length > 0 ? { id: Date.now(), items: wps } : null
+                  );
                   setPendingTaskRequest({ id: Date.now(), text: taskText });
                   navigateTo('mission', true);
                 }}
-                onStartManualDrive={(site) => {
+                onStartManualDrive={(site, wps) => {
                   setLandingSite(site);
                   setManualRun(null);
                   setAgentRun(null);
                   setActiveReport(null);
+                  setDebriefPhotos([]);
                   setPendingTaskRequest(null);
+                  setPendingWaypoints(
+                    wps && wps.length > 0 ? { id: Date.now(), items: wps } : null
+                  );
                   setManualModeRequested(true);
                   navigateTo('mission');
                 }}
@@ -324,12 +467,15 @@ export default function App() {
               paused={activeModal !== 'none'}
               restartNonce={restartNonce}
               initialTaskRequest={pendingTaskRequest}
+              initialWaypoints={pendingWaypoints}
               initialManualMode={manualModeRequested}
               onClearInitialTask={() => {
                 setPendingTaskRequest(null);
                 setManualModeRequested(false);
+                setPendingWaypoints(null);
               }}
               onSaveMissionReport={handleSaveMissionReport}
+              onMissionFolderChanged={() => void refreshMissionHistory()}
               onRetryLoadTerrain={() => void fetchTerrain()}
               onLoadLocalTerrain={handleLoadLocalTerrain}
               maxSlopeDeg={maxSlopeDeg}
@@ -342,19 +488,23 @@ export default function App() {
               agentRun={agentRun}
               onSaveManualRun={setManualRun}
               onSaveAgentRun={setAgentRun}
-              onOpenDebrief={() => navigateTo('debrief')}
+              onOpenDebrief={(photos) => {
+                if (photos) setDebriefPhotos(photos);
+                navigateTo('debrief');
+              }}
               onBackToGlobe={() => navigateTo('intro')}
             />
           )}
 
           {screen === 'history' && (
             <HistoryScreen
-              reports={missionHistory}
+              folders={missionFolders}
+              quota={storageQuota}
+              loading={historyLoading}
+              storageError={storageError}
               units={settings.units}
-              onSelectReport={(report) => {
-                setActiveReport(report);
-                navigateTo('debrief');
-              }}
+              onOpenFolder={(folder) => void handleOpenFolder(folder)}
+              onDeleteFolder={(missionId) => void handleDeleteFolder(missionId)}
               onClearHistory={handleClearHistory}
               onStartNewMission={handleStartNewMission}
             />
@@ -365,6 +515,8 @@ export default function App() {
               manualRun={manualRun}
               agentRun={agentRun}
               activeReport={activeReport}
+              photos={debriefPhotos}
+              onDeletePhoto={handleDeleteDebriefPhoto}
               maxSlopeDeg={maxSlopeDeg}
               units={settings.units}
               onBackToMission={() => navigateTo('mission')}

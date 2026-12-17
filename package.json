@@ -10,7 +10,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "node --import tsx --test src/lib/astar.test.ts src/lib/mapViewport.test.ts src/lib/demoMission.test.ts src/lib/sphereRover.test.ts src/lib/moonSurface.test.ts src/lib/realMissions.test.ts src/lib/lunarTerrain3d.test.ts src/lib/rockField.test.ts src/lib/roverSensing.test.ts src/lib/agentService.test.ts src/lib/missionHistory.test.ts src/lib/astronomySky.test.ts src/lib/api.test.ts"
+    "test": "node --import tsx --test src/lib/astar.test.ts src/lib/multiWaypoint.test.ts src/lib/mapViewport.test.ts src/lib/demoMission.test.ts src/lib/sphereRover.test.ts src/lib/moonSurface.test.ts src/lib/realMissions.test.ts src/lib/lunarTerrain3d.test.ts src/lib/rockField.test.ts src/lib/roverSensing.test.ts src/lib/agentService.test.ts src/lib/missionHistory.test.ts src/lib/missionExport.test.ts src/lib/astronomySky.test.ts src/lib/api.test.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",
@@ -20,6 +20,7 @@
     "astronomy-engine": "2.1.19",
     "dotenv": "^17.2.3",
     "express": "^4.21.2",
+    "jszip": "3.10.1",
     "lucide-react": "^0.546.0",
     "motion": "^12.23.24",
     "react": "^19.0.1",

@@ -1,17 +1,27 @@
-import { ArrowLeft, BookOpen, Compass, Printer, RotateCcw, Star } from 'lucide-react';
+import { ArrowLeft, BookOpen, Camera, Compass, Printer, RotateCcw, Star } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import type { StraightLineBaseline } from '../lib/astar.ts';
+import { PHOTO_HONESTY_CAPTION } from '../lib/missionStore.ts';
 import {
   formatDistanceValue,
   getDistanceUnitLabel,
   type UnitSystem,
 } from '../lib/settings.ts';
-import type { MissionReportRecord, MissionRunLog, MissionVerdictKind, RunMetrics } from '../types/mission.ts';
+import type {
+  MissionReportRecord,
+  MissionRunLog,
+  MissionVerdictKind,
+  RunMetrics,
+  StoredMissionPhoto,
+} from '../types/mission.ts';
+import { PhotoGalleryPanel } from './PhotoGalleryPanel.tsx';
 
 interface DebriefScreenProps {
   manualRun: RunMetrics | null;
   agentRun: RunMetrics | null;
   activeReport?: MissionReportRecord | null;
+  photos?: StoredMissionPhoto[];
+  onDeletePhoto?: (photoId: string) => void;
   maxSlopeDeg: number;
   units?: UnitSystem;
   onBackToMission: () => void;
@@ -163,12 +173,44 @@ function RouteSnapshotSvg({ runLog }: { runLog: MissionRunLog }) {
           />
         )}
 
-        {endPt && (
+        {endPt && !(runLog.waypoints && runLog.waypoints.length >= 2) && (
           <g transform={`translate(${toCoord(endPt.x)}, ${toCoord(endPt.y)})`}>
             <circle r={5.5} fill="none" stroke="#F2A541" strokeWidth={1.8} />
             <circle r={2} fill="#F2A541" />
           </g>
         )}
+
+        {runLog.waypoints &&
+          runLog.waypoints.length >= 2 &&
+          runLog.waypoints.map((wp, idx) => {
+            const cx = toCoord(wp.cell.x);
+            const cy = toCoord(wp.cell.y);
+            const color = idx === 0 ? '#E8EEF5' : '#5FD0C5';
+            return (
+              <g key={wp.id} transform={`translate(${cx}, ${cy})`}>
+                <rect
+                  x={-7}
+                  y={-7}
+                  width={14}
+                  height={14}
+                  fill="#05070D"
+                  stroke={color}
+                  strokeWidth={1.4}
+                />
+                <text
+                  x={0}
+                  y={3.2}
+                  textAnchor="middle"
+                  fontSize="9"
+                  fontWeight="bold"
+                  fontFamily="monospace"
+                  fill={color}
+                >
+                  {wp.letter}
+                </text>
+              </g>
+            );
+          })}
       </svg>
       <div className="mt-2.5 flex flex-wrap items-center justify-center gap-4 text-[11px] text-[#8C8A86]">
         <span className="inline-flex items-center gap-1.5 text-[#5FD0C5]">
@@ -212,6 +254,8 @@ export function DebriefScreen({
   manualRun,
   agentRun,
   activeReport = null,
+  photos = [],
+  onDeletePhoto,
   maxSlopeDeg,
   units = 'metric',
   onBackToMission,
@@ -436,6 +480,104 @@ export function DebriefScreen({
                 </div>
               </div>
 
+              {(() => {
+                const legs = activeReport.runLog.legs ?? activeReport.legs ?? [];
+                const visitedOrder =
+                  activeReport.runLog.visitedOrder ?? activeReport.visitedOrder ?? [];
+                const returnToStart =
+                  activeReport.runLog.returnToStart ?? activeReport.returnToStart ?? false;
+                if (legs.length === 0) return null;
+
+                const statusLabel = (s: string) => {
+                  if (s === 'completed') return { text: 'შესრულდა', cls: 'text-[#5FD0C5]' };
+                  if (s === 'skipped') return { text: 'გამოტოვდა', cls: 'text-[#F2A541]' };
+                  if (s === 'stopped') return { text: 'შეჩერდა', cls: 'text-[#F2A541]' };
+                  if (s === 'failed') return { text: 'ჩაიშალა', cls: 'text-[#E5533D]' };
+                  if (s === 'active') return { text: 'მიმდინარე', cls: 'text-[#5FD0C5]' };
+                  return { text: 'მოლოდინში', cls: 'text-[#8C8A86]' };
+                };
+
+                return (
+                  <div className="border border-[#8C8A86]/25 bg-[#05070D] p-4 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <h2 className="text-xs font-semibold text-[#5FD0C5]">
+                        ეტაპების ანგარიში ({legs.length} ეტაპი)
+                      </h2>
+                      <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                        {visitedOrder.length > 0 && (
+                          <span className="font-mono tabular-nums text-[#E8EEF5]">
+                            მონახულებული წერტილები: {visitedOrder.join(' → ')}
+                          </span>
+                        )}
+                        {returnToStart && (
+                          <span className="border border-[#5FD0C5]/40 px-1.5 py-0.5 text-[#5FD0C5]">
+                            დაბრუნება A-ში
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="overflow-x-auto border border-[#8C8A86]/20">
+                      <table className="w-full text-left border-collapse text-xs">
+                        <thead>
+                          <tr className="border-b border-[#8C8A86]/20 text-[#8C8A86]">
+                            <th className="py-2 px-2.5">ეტაპი</th>
+                            <th className="py-2 px-2.5">სტატუსი</th>
+                            <th className="py-2 px-2.5">გეგმ. / ფაქტ.</th>
+                            <th className="py-2 px-2.5">მაქს. დახრა</th>
+                            <th className="py-2 px-2.5">შეჯახ. / გადაგ.</th>
+                            <th className="py-2 px-2.5">ფოტო</th>
+                            <th className="py-2 px-2.5">დრო</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-[#8C8A86]/15 font-mono tabular-nums">
+                          {legs.map((leg) => {
+                            const st = statusLabel(leg.status);
+                            return (
+                              <tr key={`${leg.legIndex}_${leg.fromLetter}_${leg.toLetter}`}>
+                                <td className="py-2 px-2.5 font-sans text-[#E8EEF5]">
+                                  <span className="inline-flex items-center gap-1.5">
+                                    <span
+                                      className="inline-block w-2 h-2 shrink-0"
+                                      style={{ backgroundColor: leg.colorHex ?? '#5FD0C5' }}
+                                    />
+                                    <span className="font-mono font-semibold">
+                                      {leg.fromLetter} → {leg.toLetter}
+                                    </span>
+                                  </span>
+                                  {leg.failureReason && (
+                                    <span className="block text-[10px] text-[#E5533D] mt-0.5">
+                                      {leg.failureReason}
+                                    </span>
+                                  )}
+                                </td>
+                                <td className={`py-2 px-2.5 font-sans ${st.cls}`}>{st.text}</td>
+                                <td className="py-2 px-2.5 text-[#E8EEF5]">
+                                  {formatDistanceValue(leg.plannedDistanceKm, units, 2)} /{' '}
+                                  {formatDistanceValue(leg.actualDistanceKm, units, 2)} {distUnit}
+                                </td>
+                                <td className="py-2 px-2.5 text-[#E8EEF5]">
+                                  {leg.plannedMaxSlopeDeg.toFixed(1)}° / {leg.actualMaxSlopeDeg.toFixed(1)}°
+                                </td>
+                                <td className="py-2 px-2.5 text-[#E8EEF5]">
+                                  {leg.collisions} / {leg.replans}
+                                </td>
+                                <td className="py-2 px-2.5 text-[#5FD0C5]">
+                                  {leg.photosCount}
+                                </td>
+                                <td className="py-2 px-2.5 text-[#8C8A86]">
+                                  {leg.elapsedSec.toFixed(1)} წმ
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                );
+              })()}
+
               <div className="border border-[#8C8A86]/25 bg-[#05070D] p-4 space-y-2">
                 <h2 className="text-xs font-semibold text-[#F2A541] flex items-center gap-1.5">
                   <Compass className="w-3.5 h-3.5" aria-hidden="true" />
@@ -480,6 +622,86 @@ export function DebriefScreen({
           </div>
         </div>
       )}
+
+      {/* Rover Mast Camera Photos & Traceable Simulation Metadata */}
+      {(activeReport || photos.length > 0) && (() => {
+        const summaryPhotos =
+          activeReport?.photos ?? activeReport?.runLog.photos ?? [];
+        const totalCount =
+          photos.length > 0
+            ? photos.length
+            : activeReport?.photosCount ??
+              activeReport?.runLog.photosCount ??
+              summaryPhotos.length;
+
+        return (
+          <div className="border border-[#8C8A86]/25 bg-[#05070D] p-5 space-y-4">
+            {photos.length > 0 ? (
+              <PhotoGalleryPanel
+                photos={photos}
+                onDeletePhoto={onDeletePhoto}
+                title={`როვერის კამერის ფოტოები (${totalCount})`}
+              />
+            ) : summaryPhotos.length > 0 ? (
+              <div className="space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h2 className="text-sm font-semibold text-[#E8EEF5] flex items-center gap-2">
+                    <Camera className="w-4 h-4 text-[#F2A541]" aria-hidden="true" />
+                    <span>როვერის კამერის ფოტოები ({totalCount})</span>
+                  </h2>
+                  <span className="text-[11px] font-mono text-[#F2A541]">
+                    {PHOTO_HONESTY_CAPTION}
+                  </span>
+                </div>
+                <div className="overflow-x-auto border border-[#8C8A86]/20">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead>
+                      <tr className="border-b border-[#8C8A86]/20 text-[#8C8A86]">
+                        <th className="py-2 px-3">#</th>
+                        <th className="py-2 px-3">აღწერა</th>
+                        <th className="py-2 px-3">ტრიგერი</th>
+                        <th className="py-2 px-3">UTC დრო</th>
+                        <th className="py-2 px-3">კოორდინატი</th>
+                        <th className="py-2 px-3">დახრა</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#8C8A86]/15 font-mono tabular-nums">
+                      {summaryPhotos.map((p) => (
+                        <tr key={p.id}>
+                          <td className="py-2 px-3 text-[#8C8A86]">#{p.sequence}</td>
+                          <td className="py-2 px-3 font-sans text-[#E8EEF5]">{p.label}</td>
+                          <td className="py-2 px-3 font-sans text-[#5FD0C5]">
+                            {p.trigger === 'scheduled'
+                              ? 'ავტო'
+                              : p.trigger === 'agent'
+                                ? 'აგენტი'
+                                : 'ხელით'}
+                          </td>
+                          <td className="py-2 px-3 text-[#8C8A86]">{p.timeUtc}</td>
+                          <td className="py-2 px-3 text-[#E8EEF5]">
+                            {p.latDeg.toFixed(4)}°, {p.lonDeg.toFixed(4)}°
+                          </td>
+                          <td className="py-2 px-3 text-[#E8EEF5]">{p.slopeDeg.toFixed(1)}°</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            ) : (
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="flex items-center gap-2 text-[#8C8A86]">
+                  <Camera className="w-4 h-4 text-[#8C8A86]" aria-hidden="true" />
+                  <span>ამ მისიაში როვერის კამერის ფოტოები არ გადაღებულა (0 კადრი).</span>
+                </div>
+                <span className="font-mono text-[11px] text-[#F2A541]">
+                  {PHOTO_HONESTY_CAPTION}
+                </span>
+              </div>
+            )}
+          </div>
+        );
+      })()}
 
       {/* Star Rating & Planner Par Summary */}
       {manualRun && manualRun.stars && (

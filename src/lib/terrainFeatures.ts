@@ -32,7 +32,7 @@ export interface GoalResolution {
   error?: string;
 }
 
-function latLonToPatchCell(
+export function latLonToPatchCell(
   landingLatDeg: number,
   landingLonDeg: number,
   targetLatDeg: number,
@@ -69,7 +69,7 @@ function latLonToPatchCell(
   return { x: gx, y: gy };
 }
 
-function cellToLatLon(
+export function cellToPatchLatLon(
   landingLatDeg: number,
   landingLonDeg: number,
   cell: Point,
@@ -81,6 +81,8 @@ function cellToLatLon(
   const northM = (half - cell.y) * cellMeters;
   return eastNorthToLatLon(landingLatDeg, landingLonDeg, eastM, northM);
 }
+
+const cellToLatLon = cellToPatchLatLon;
 
 /**
  * Extracts real named topographic features directly from the active DEM patch grid:

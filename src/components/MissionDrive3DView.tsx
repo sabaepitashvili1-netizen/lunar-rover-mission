@@ -46,13 +46,29 @@ import {
   createSpaceSkyEnvironment,
   type SpaceSkyEnvironment,
 } from '../lib/skyEnvironment3d.ts';
+import {
+  composeCaptionedMastPhoto,
+  createOffscreenMastRenderRig,
+  flipGlRgbaToCanvas,
+  formatUtcTimestamp,
+  getPhotoCaptureResolution,
+  MAST_CAMERA_FOV_DEG,
+} from '../lib/photoCapture.ts';
 import type { TerrainData } from '../lib/terrain.ts';
-import type { RunEventKind } from '../types/mission.ts';
+import type {
+  MissionWaypoint,
+  PhotoScheduleRule,
+  PhotoTriggerKind,
+  PlannedMissionLeg,
+  RunEventKind,
+  StoredMissionPhoto,
+  TrackSampleRow,
+} from '../types/mission.ts';
 import type { SkySettingsState } from '../types/sky.ts';
 import { SkyAnnotationsLayer, type SkyOverlayPoolHandle } from './SkyControlPanel.tsx';
 import type { JoystickAxis } from './TouchJoystick.tsx';
 
-export type CameraMode = 'chase' | 'cockpit' | 'overhead';
+export type CameraMode = 'chase' | 'mast' | 'cockpit' | 'overhead';
 
 export interface LiveTelemetry3D {
   eastM: number;
@@ -75,6 +91,11 @@ export interface AgentProgressReport {
   active: boolean;
   completed: boolean;
   progressPct: number;
+  legProgressPct?: number;
+  legActualDistanceKm?: number;
+  legMaxSlopeDeg?: number;
+  legCollisions?: number;
+  legReplans?: number;
   globalDistanceKm: number;
   actualDistanceKm: number;
   localDetours: number;
@@ -89,9 +110,21 @@ export interface AgentProgressReport {
 interface MissionDrive3DViewProps {
   surfaceContext: SurfaceContext;
   patchGrid: TerrainData;
+  activeMissionId: string;
+  siteLabel: string;
+  inSouthPole80m?: boolean;
   goalCell: Point | null;
   agentPath: ReadonlyArray<Point>;
+  waypoints?: ReadonlyArray<MissionWaypoint>;
+  plannedLegs?: ReadonlyArray<PlannedMissionLeg>;
+  activeLegIndex?: number;
+  missionSessionNonce?: number;
+  pauseExecution?: boolean;
   cameraMode: CameraMode;
+  pipEnabled: boolean;
+  onTogglePip?: () => void;
+  captureRequest?: { id: number; trigger: PhotoTriggerKind; label: string } | null;
+  photoSchedule?: ReadonlyArray<PhotoScheduleRule>;
   showSlopeOverlay: boolean;
   illustrativeDetailEnabled: boolean;
   rockAbundance: number;
@@ -117,6 +150,9 @@ interface MissionDrive3DViewProps {
   onSensorUpdate: (scan: ForwardSensorScan) => void;
   onPerceptionUpdate?: (perception: RoverPerception) => void;
   onPickGoalCell?: (pt: Point) => void;
+  onPhotoCaptured?: (photo: StoredMissionPhoto) => void;
+  onPhotoError?: (msg: string) => void;
+  onTrackSample?: (sample: TrackSampleRow) => void;
   onAgentReplanned?: (
     newPath: Point[],
     replanCount: number,
@@ -233,9 +269,21 @@ function computePathDistanceKm(
 export function MissionDrive3DView({
   surfaceContext,
   patchGrid,
+  activeMissionId,
+  siteLabel,
+  inSouthPole80m = false,
   goalCell,
   agentPath,
+  waypoints = [],
+  plannedLegs = [],
+  activeLegIndex = 0,
+  missionSessionNonce,
+  pauseExecution = false,
   cameraMode,
+  pipEnabled,
+  onTogglePip,
+  captureRequest = null,
+  photoSchedule = [],
   showSlopeOverlay,
   illustrativeDetailEnabled,
   rockAbundance,
@@ -261,6 +309,9 @@ export function MissionDrive3DView({
   onSensorUpdate,
   onPerceptionUpdate,
   onPickGoalCell,
+  onPhotoCaptured,
+  onPhotoError,
+  onTrackSample,
   onAgentReplanned,
   onAgentEvent,
   onAgentSafetyStop,
@@ -270,14 +321,25 @@ export function MissionDrive3DView({
   onGoalReached,
 }: MissionDrive3DViewProps) {
   const mountRef = useRef<HTMLDivElement | null>(null);
+  const pipCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const skyOverlayPoolRef = useRef<SkyOverlayPoolHandle | null>(null);
 
   const propsRef = useRef({
     surfaceContext,
     patchGrid,
+    activeMissionId,
+    siteLabel,
+    inSouthPole80m,
     goalCell,
     agentPath,
+    waypoints,
+    plannedLegs,
+    activeLegIndex,
+    missionSessionNonce,
+    pauseExecution,
     cameraMode,
+    pipEnabled,
+    photoSchedule,
     showSlopeOverlay,
     illustrativeDetailEnabled,
     rockAbundance,
@@ -298,9 +360,19 @@ export function MissionDrive3DView({
   propsRef.current = {
     surfaceContext,
     patchGrid,
+    activeMissionId,
+    siteLabel,
+    inSouthPole80m,
     goalCell,
     agentPath,
+    waypoints,
+    plannedLegs,
+    activeLegIndex,
+    missionSessionNonce,
+    pauseExecution,
     cameraMode,
+    pipEnabled,
+    photoSchedule,
     showSlopeOverlay,
     illustrativeDetailEnabled,
     rockAbundance,
@@ -325,6 +397,9 @@ export function MissionDrive3DView({
     onSensorUpdate,
     onPerceptionUpdate,
     onPickGoalCell,
+    onPhotoCaptured,
+    onPhotoError,
+    onTrackSample,
     onAgentReplanned,
     onAgentEvent,
     onAgentSafetyStop,
@@ -339,6 +414,9 @@ export function MissionDrive3DView({
     onSensorUpdate,
     onPerceptionUpdate,
     onPickGoalCell,
+    onPhotoCaptured,
+    onPhotoError,
+    onTrackSample,
     onAgentReplanned,
     onAgentEvent,
     onAgentSafetyStop,
@@ -353,6 +431,11 @@ export function MissionDrive3DView({
   const rebuildRouteFnRef = useRef<(() => void) | null>(null);
   const refreshSurfaceFnRef = useRef<(() => void) | null>(null);
   const startAgentFnRef = useRef<(() => void) | null>(null);
+  const advanceLegFnRef = useRef<(() => void) | null>(null);
+  const captureFnRef = useRef<((trigger: PhotoTriggerKind, label: string) => void) | null>(null);
+  const handledCaptureIdRef = useRef<number>(0);
+  const prevSessionNonceRef = useRef<number | undefined>(missionSessionNonce);
+  const prevAutoActiveRef = useRef<boolean>(autoAgentActive);
 
   useEffect(() => {
     if (recoverSignal > 0) recoverFnRef.current?.();
@@ -363,6 +446,7 @@ export function MissionDrive3DView({
   }, [restartSignal]);
 
   const [showRedFlash, setShowRedFlash] = useState(false);
+  const [showShutterFlash, setShowShutterFlash] = useState(false);
 
   useEffect(() => {
     if (collisionFlashAt <= 0) {
@@ -376,17 +460,36 @@ export function MissionDrive3DView({
 
   useEffect(() => {
     rebuildRouteFnRef.current?.();
-  }, [goalCell, agentPath, patchGrid]);
+  }, [goalCell, agentPath, patchGrid, waypoints, plannedLegs, activeLegIndex]);
 
   useEffect(() => {
     refreshSurfaceFnRef.current?.();
   }, [illustrativeDetailEnabled, rockAbundance]);
 
   useEffect(() => {
-    if (autoAgentActive) {
+    if (missionSessionNonce !== undefined) {
+      if (missionSessionNonce > 0 && missionSessionNonce !== prevSessionNonceRef.current) {
+        prevSessionNonceRef.current = missionSessionNonce;
+        startAgentFnRef.current?.();
+      }
+    } else if (autoAgentActive && !prevAutoActiveRef.current) {
       startAgentFnRef.current?.();
     }
-  }, [autoAgentActive]);
+    prevAutoActiveRef.current = autoAgentActive;
+  }, [autoAgentActive, missionSessionNonce]);
+
+  useEffect(() => {
+    if (autoAgentActive) {
+      advanceLegFnRef.current?.();
+    }
+  }, [activeLegIndex, goalCell, autoAgentActive]);
+
+  useEffect(() => {
+    if (captureRequest && captureRequest.id > 0 && captureRequest.id !== handledCaptureIdRef.current) {
+      handledCaptureIdRef.current = captureRequest.id;
+      captureFnRef.current?.(captureRequest.trigger, captureRequest.label);
+    }
+  }, [captureRequest]);
 
   useEffect(() => {
     const mount = mountRef.current;
@@ -446,6 +549,10 @@ export function MissionDrive3DView({
     const w = mount.clientWidth || window.innerWidth;
     const h = mount.clientHeight || window.innerHeight;
     const camera = new THREE.PerspectiveCamera(54, w / h, 0.15, 7000);
+    const mastCamera = new THREE.PerspectiveCamera(MAST_CAMERA_FOV_DEG, 16 / 9, 0.12, 7000);
+    const mastRenderRig = createOffscreenMastRenderRig(renderer);
+    const _mastWorldPos = new THREE.Vector3();
+    const _mastWorldQuat = new THREE.Quaternion();
 
     // Single strong directional sun (long hard shadows at low angle) + Earthshine
     const sunLight = new THREE.DirectionalLight(0xfff6e8, 3.7);
@@ -845,7 +952,7 @@ export function MissionDrive3DView({
     scene.add(dustPoints);
     let dustCursor = 0;
 
-    // A* cyan ground ribbon + 3D Goal Beacon
+    // A* ground ribbons (single route + multi-leg colored routes) & lettered 3D waypoint markers
     const routeMat = new THREE.MeshBasicMaterial({
       color: 0x5fd0c5,
       transparent: true,
@@ -856,6 +963,79 @@ export function MissionDrive3DView({
     const routeMesh = new THREE.Mesh(new THREE.BufferGeometry(), routeMat);
     routeMesh.visible = false;
     scene.add(routeMesh);
+
+    const legsGroup = new THREE.Group();
+    scene.add(legsGroup);
+    const waypointMarkersGroup = new THREE.Group();
+    scene.add(waypointMarkersGroup);
+
+    const disposableRouteGeos: THREE.BufferGeometry[] = [];
+    const disposableRouteMats: THREE.Material[] = [];
+    const disposableRouteTexs: THREE.Texture[] = [];
+
+    const disposeMultiWaypointMeshes = () => {
+      while (legsGroup.children.length > 0) {
+        legsGroup.remove(legsGroup.children[0]);
+      }
+      while (waypointMarkersGroup.children.length > 0) {
+        waypointMarkersGroup.remove(waypointMarkersGroup.children[0]);
+      }
+      while (disposableRouteGeos.length > 0) {
+        disposableRouteGeos.pop()?.dispose();
+      }
+      while (disposableRouteMats.length > 0) {
+        disposableRouteMats.pop()?.dispose();
+      }
+      while (disposableRouteTexs.length > 0) {
+        disposableRouteTexs.pop()?.dispose();
+      }
+    };
+
+    const createWaypointSpriteBadge = (
+      letter: string,
+      colorHex: string,
+      actionTag: string
+    ): { sprite: THREE.Sprite; tex: THREE.CanvasTexture; mat: THREE.SpriteMaterial } => {
+      const cv = document.createElement('canvas');
+      cv.width = 128;
+      cv.height = 128;
+      const c2 = cv.getContext('2d');
+      if (c2) {
+        c2.clearRect(0, 0, 128, 128);
+        c2.fillStyle = 'rgba(5, 7, 13, 0.92)';
+        c2.strokeStyle = colorHex;
+        c2.lineWidth = 8;
+        c2.beginPath();
+        c2.arc(64, 58, 44, 0, Math.PI * 2);
+        c2.fill();
+        c2.stroke();
+
+        c2.fillStyle = '#E8EEF5';
+        c2.font = 'bold 48px monospace';
+        c2.textAlign = 'center';
+        c2.textBaseline = 'middle';
+        c2.fillText(letter, 64, 58);
+
+        if (actionTag) {
+          c2.fillStyle = colorHex;
+          c2.fillRect(26, 98, 76, 24);
+          c2.fillStyle = '#05070D';
+          c2.font = 'bold 16px monospace';
+          c2.fillText(actionTag, 64, 111);
+        }
+      }
+      const tex = new THREE.CanvasTexture(cv);
+      tex.colorSpace = THREE.SRGBColorSpace;
+      const mat = new THREE.SpriteMaterial({
+        map: tex,
+        transparent: true,
+        depthTest: false,
+      });
+      const sprite = new THREE.Sprite(mat);
+      sprite.scale.set(5.4, 5.4, 1);
+      sprite.renderOrder = 20;
+      return { sprite, tex, mat };
+    };
 
     const beaconGroup = new THREE.Group();
     beaconGroup.visible = false;
@@ -886,10 +1066,17 @@ export function MissionDrive3DView({
     let prevGoalKey = '';
 
     const rebuildRouteAndGoal = () => {
-      const { patchGrid: pg, goalCell: gc, agentPath: ap } = propsRef.current;
+      const {
+        patchGrid: pg,
+        goalCell: gc,
+        agentPath: ap,
+        waypoints: wps,
+        plannedLegs: legsList,
+        activeLegIndex: curLegIdx,
+      } = propsRef.current;
       const ctx = getEffectiveSurfaceCtx();
 
-      const nextGoalKey = gc ? `${gc.x},${gc.y}` : '';
+      const nextGoalKey = `${gc ? `${gc.x},${gc.y}` : ''}|${curLegIdx}`;
       if (nextGoalKey !== prevGoalKey) {
         prevGoalKey = nextGoalKey;
         goalNotified = false;
@@ -904,30 +1091,149 @@ export function MissionDrive3DView({
         beaconGroup.visible = false;
       }
 
-      if (routeGeo) {
-        routeGeo.dispose();
-        routeGeo = null;
-      }
-      if (ap.length >= 2) {
-        const pts: THREE.Vector3[] = [];
-        for (let i = 0; i < ap.length; i++) {
-          const m = patchCellToWorldMeters(pg, ap[i]);
-          const gy = sampleVisualSurfaceHeightMeters(ctx, m.eastM, m.northM);
-          pts.push(new THREE.Vector3(m.eastM, gy + 0.45, -m.northM));
-        }
-        const curve = new THREE.CatmullRomCurve3(pts);
-        routeGeo = new THREE.TubeGeometry(
-          curve,
-          Math.min(320, ap.length * 4),
-          0.52,
-          5,
-          false
-        );
-        routeMesh.geometry.dispose();
-        routeMesh.geometry = routeGeo;
-        routeMesh.visible = true;
-      } else {
+      disposeMultiWaypointMeshes();
+
+      // Render multi-leg colored paths when plannedLegs exist
+      if (legsList && legsList.length > 0) {
         routeMesh.visible = false;
+        const wpMap = new Map((wps ?? []).map((w) => [w.id, w]));
+        for (let li = 0; li < legsList.length; li++) {
+          const leg = legsList[li];
+          const isCur = li === curLegIdx;
+          if (leg.found && leg.path.length >= 2) {
+            const pts: THREE.Vector3[] = [];
+            for (let i = 0; i < leg.path.length; i++) {
+              const m = patchCellToWorldMeters(pg, leg.path[i]);
+              const gy = sampleVisualSurfaceHeightMeters(ctx, m.eastM, m.northM);
+              pts.push(new THREE.Vector3(m.eastM, gy + (isCur ? 0.5 : 0.36), -m.northM));
+            }
+            const curve = new THREE.CatmullRomCurve3(pts);
+            const tGeo = new THREE.TubeGeometry(
+              curve,
+              Math.min(280, leg.path.length * 3),
+              isCur ? 0.56 : 0.38,
+              5,
+              false
+            );
+            const tMat = new THREE.MeshBasicMaterial({
+              color: new THREE.Color(leg.colorHex),
+              transparent: true,
+              opacity: isCur ? 0.94 : 0.58,
+              side: THREE.DoubleSide,
+            });
+            legsGroup.add(new THREE.Mesh(tGeo, tMat));
+            disposableRouteGeos.push(tGeo);
+            disposableRouteMats.push(tMat);
+          } else if (!leg.found) {
+            const fWp = wpMap.get(leg.fromId);
+            const tWp = wpMap.get(leg.toId);
+            if (fWp && tWp) {
+              const fm = patchCellToWorldMeters(pg, fWp.cell);
+              const tm = patchCellToWorldMeters(pg, tWp.cell);
+              const fy = sampleVisualSurfaceHeightMeters(ctx, fm.eastM, fm.northM) + 0.9;
+              const ty = sampleVisualSurfaceHeightMeters(ctx, tm.eastM, tm.northM) + 0.9;
+              const pts: THREE.Vector3[] = [];
+              for (let s = 0; s <= 12; s++) {
+                const t = s / 12;
+                const e = fm.eastM + (tm.eastM - fm.eastM) * t;
+                const n = fm.northM + (tm.northM - fm.northM) * t;
+                const y = Math.max(
+                  sampleVisualSurfaceHeightMeters(ctx, e, n) + 0.9,
+                  fy + (ty - fy) * t
+                );
+                pts.push(new THREE.Vector3(e, y, -n));
+              }
+              const curve = new THREE.CatmullRomCurve3(pts);
+              const errGeo = new THREE.TubeGeometry(curve, 36, 0.48, 5, false);
+              const errMat = new THREE.MeshBasicMaterial({
+                color: 0xe5533d,
+                transparent: true,
+                opacity: 0.88,
+                side: THREE.DoubleSide,
+              });
+              legsGroup.add(new THREE.Mesh(errGeo, errMat));
+              disposableRouteGeos.push(errGeo);
+              disposableRouteMats.push(errMat);
+            }
+          }
+        }
+      } else {
+        if (routeGeo) {
+          routeGeo.dispose();
+          routeGeo = null;
+        }
+        if (ap.length >= 2) {
+          const pts: THREE.Vector3[] = [];
+          for (let i = 0; i < ap.length; i++) {
+            const m = patchCellToWorldMeters(pg, ap[i]);
+            const gy = sampleVisualSurfaceHeightMeters(ctx, m.eastM, m.northM);
+            pts.push(new THREE.Vector3(m.eastM, gy + 0.45, -m.northM));
+          }
+          const curve = new THREE.CatmullRomCurve3(pts);
+          routeGeo = new THREE.TubeGeometry(
+            curve,
+            Math.min(320, ap.length * 4),
+            0.52,
+            5,
+            false
+          );
+          routeMesh.geometry.dispose();
+          routeMesh.geometry = routeGeo;
+          routeMesh.visible = true;
+        } else {
+          routeMesh.visible = false;
+        }
+      }
+
+      // Render 3D lettered waypoint pins (A, B, C...)
+      if (wps && wps.length > 0) {
+        for (let i = 0; i < wps.length; i++) {
+          const wp = wps[i];
+          const m = patchCellToWorldMeters(pg, wp.cell);
+          const gy = sampleVisualSurfaceHeightMeters(ctx, m.eastM, m.northM);
+          const inLeg = (legsList ?? []).find((l) => l.toId === wp.id && !l.isReturnLeg);
+          const colorHex = wp.isStart
+            ? '#F2A541'
+            : inLeg && !inLeg.found
+              ? '#E5533D'
+              : inLeg?.colorHex ?? '#5FD0C5';
+
+          const rGeo = new THREE.RingGeometry(1.7, 2.3, 24);
+          rGeo.rotateX(-Math.PI / 2);
+          const rMat = new THREE.MeshBasicMaterial({
+            color: new THREE.Color(colorHex),
+            side: THREE.DoubleSide,
+            transparent: true,
+            opacity: 0.92,
+          });
+          const rMesh = new THREE.Mesh(rGeo, rMat);
+          rMesh.position.set(m.eastM, gy + 0.14, -m.northM);
+          waypointMarkersGroup.add(rMesh);
+
+          const pGeo = new THREE.CylinderGeometry(0.14, 0.22, 6.2, 8);
+          const pMat = new THREE.MeshBasicMaterial({
+            color: new THREE.Color(colorHex),
+            transparent: true,
+            opacity: 0.72,
+          });
+          const pMesh = new THREE.Mesh(pGeo, pMat);
+          pMesh.position.set(m.eastM, gy + 3.1, -m.northM);
+          waypointMarkersGroup.add(pMesh);
+
+          const actionTag =
+            wp.action === 'photo'
+              ? 'PHOTO'
+              : wp.action === 'wait'
+                ? `${wp.waitSec ?? 5}s`
+                : '';
+          const badge = createWaypointSpriteBadge(wp.letter, colorHex, actionTag);
+          badge.sprite.position.set(m.eastM, gy + 7.6, -m.northM);
+          waypointMarkersGroup.add(badge.sprite);
+
+          disposableRouteGeos.push(rGeo, pGeo);
+          disposableRouteMats.push(rMat, pMat, badge.mat);
+          disposableRouteTexs.push(badge.tex);
+        }
       }
     };
     rebuildRouteFnRef.current = rebuildRouteAndGoal;
@@ -963,6 +1269,10 @@ export function MissionDrive3DView({
     let agentDetours = 0;
     let agentDetourMeters = 0;
     let agentActualMeters = 0;
+    let legActualMeters = 0;
+    let legMaxSlopeDeg = 0;
+    let legCollisions = 0;
+    let legReplans = 0;
     let agentCollisions = 0;
     let agentReplans = 0;
     let agentRocksAvoided = 0;
@@ -977,9 +1287,29 @@ export function MissionDrive3DView({
     let localBlockedCells: Point[] = [];
     let latestPerception: RoverPerception | null = null;
     let lastAnnouncementMs = 0;
+
+    // Photo capture & autonomous photo stop state
+    let photoSeqCounter = 0;
+    let photoCaptureBusy = false;
+    let pendingManualCapture: { trigger: PhotoTriggerKind; label: string } | null = null;
+    let lastPipRenderMs = 0;
+    let lastTrackSampleMs = 0;
+    let missionElapsedRunSec = 0;
+    let lastPhotoDistM = 0;
+    let lastFeaturePhotoMs = 0;
+    let lastFeaturePhotoEast = 0;
+    let lastFeaturePhotoNorth = 0;
+    const waypointPhotoBuckets = new Set<number>();
+    let photoPauseRemainingSec = 0;
+    let activeStopPhoto: { label: string; captured: boolean } | null = null;
+
+    captureFnRef.current = (trigger, label) => {
+      pendingManualCapture = { trigger, label };
+    };
+
     const emitEvent = (kind: RunEventKind, msg: string, minGapMs = 1400) => {
       const now = performance.now();
-      if (kind !== 'start' && kind !== 'done' && kind !== 'fail' && kind !== 'replan' && now - lastAnnouncementMs < minGapMs) {
+      if (kind !== 'start' && kind !== 'done' && kind !== 'fail' && kind !== 'replan' && kind !== 'photo' && now - lastAnnouncementMs < minGapMs) {
         return;
       }
       lastAnnouncementMs = now;
@@ -1052,6 +1382,10 @@ export function MissionDrive3DView({
       agentDetours = 0;
       agentDetourMeters = 0;
       agentActualMeters = 0;
+      legActualMeters = 0;
+      legMaxSlopeDeg = 0;
+      legCollisions = 0;
+      legReplans = 0;
       agentCollisions = 0;
       agentReplans = 0;
       agentRocksAvoided = 0;
@@ -1062,11 +1396,39 @@ export function MissionDrive3DView({
       lastControlSteer = 0;
       stuckTimerSec = 0;
       localBlockedCells = [];
+      missionElapsedRunSec = 0;
+      lastPhotoDistM = 0;
+      lastFeaturePhotoMs = 0;
+      lastFeaturePhotoEast = pose.eastM;
+      lastFeaturePhotoNorth = pose.northM;
+      waypointPhotoBuckets.clear();
+      photoPauseRemainingSec = 0;
+      activeStopPhoto = null;
+      goalNotified = false;
       agentGlobalDistKm = computePathDistanceKm(
         propsRef.current.patchGrid,
         propsRef.current.agentPath
       );
       emitEvent('start', 'მარშრუტის შესრულება დაიწყო', 0);
+    };
+
+    advanceLegFnRef.current = () => {
+      agentWaypointIdx = 0;
+      legActualMeters = 0;
+      legMaxSlopeDeg = 0;
+      legCollisions = 0;
+      legReplans = 0;
+      localBlockedCells = [];
+      stuckTimerSec = 0;
+      agentDetourActive = false;
+      controlAccumSec = 0.1;
+      lastControlThrottle = 0;
+      lastControlSteer = 0;
+      goalNotified = false;
+      agentGlobalDistKm = computePathDistanceKm(
+        propsRef.current.patchGrid,
+        propsRef.current.agentPath
+      );
     };
 
     refreshTerrainAroundRover(true);
@@ -1259,6 +1621,10 @@ export function MissionDrive3DView({
       agentDetours = 0;
       agentDetourMeters = 0;
       agentActualMeters = 0;
+      legActualMeters = 0;
+      legMaxSlopeDeg = 0;
+      legCollisions = 0;
+      legReplans = 0;
       agentCollisions = 0;
       agentReplans = 0;
       agentRocksAvoided = 0;
@@ -1453,12 +1819,20 @@ export function MissionDrive3DView({
       let throttle = manualThrottle;
       let steer = manualSteer;
 
-      if (p.autoAgentActive && p.goalCell && dt > 0 && dropElapsed >= dropDuration) {
+      if (p.autoAgentActive && p.pauseExecution) {
+        throttle = 0;
+        steer = 0;
+      } else if (p.autoAgentActive && p.goalCell && dt > 0 && dropElapsed >= dropDuration) {
         if (manualOverride) {
           callbacksRef.current.onAgentStateChange({
             active: false,
             completed: false,
             progressPct: computeProgressPct(p.agentPath.length, agentWaypointIdx, false),
+            legProgressPct: computeProgressPct(p.agentPath.length, agentWaypointIdx, false),
+            legActualDistanceKm: legActualMeters / 1000,
+            legMaxSlopeDeg,
+            legCollisions,
+            legReplans,
             globalDistanceKm: agentGlobalDistKm,
             actualDistanceKm: agentActualMeters / 1000,
             localDetours: agentDetours,
@@ -1511,20 +1885,92 @@ export function MissionDrive3DView({
             lastControlThrottle = agentOut.throttle;
             lastControlSteer = agentOut.steer;
 
-            if (Math.abs(lastControlThrottle) > 0.25 && Math.abs(pose.speedMps) < 0.25) {
+            // Evaluate scheduled autonomous photo stops (every_km, at_features, at_waypoints)
+            if (photoPauseRemainingSec <= 0 && !agentOut.reachedGoal && p.photoSchedule.length > 0) {
+              let triggerLabel: string | null = null;
+              for (const rule of p.photoSchedule) {
+                if (rule.mode === 'every_km') {
+                  const intervalM = Math.max(200, (rule.everyKm ?? 1) * 1000);
+                  if (agentActualMeters - lastPhotoDistM >= intervalM) {
+                    lastPhotoDistM = agentActualMeters;
+                    triggerLabel = rule.label || `გავლილი ${(agentActualMeters / 1000).toFixed(2)} კმ`;
+                    break;
+                  }
+                } else if (rule.mode === 'at_features') {
+                  const nowMsCheck = performance.now();
+                  const distSinceFeat = Math.hypot(
+                    pose.eastM - lastFeaturePhotoEast,
+                    pose.northM - lastFeaturePhotoNorth
+                  );
+                  if (nowMsCheck - lastFeaturePhotoMs >= 7500 && distSinceFeat >= 75) {
+                    const targets = rule.features ?? ['crater_edge', 'ridge', 'rock'];
+                    const nearCrater = sensorScan.detections.find(
+                      (d) => d.kind === 'crater_edge' && d.distanceM <= 13
+                    );
+                    const nearRock = sensorScan.detections.find(
+                      (d) => d.kind === 'rock' && d.distanceM <= 10
+                    );
+                    if (targets.includes('crater_edge') && (nearCrater || latestPerception?.landform === 'rim')) {
+                      triggerLabel = rule.label || 'კრატერის კიდე';
+                    } else if (targets.includes('ridge') && latestPerception?.landform === 'ridge') {
+                      triggerLabel = rule.label || 'ქედი';
+                    } else if (targets.includes('rock') && nearRock) {
+                      triggerLabel = rule.label || 'ქვის ველი';
+                    }
+                    if (triggerLabel) {
+                      lastFeaturePhotoMs = nowMsCheck;
+                      lastFeaturePhotoEast = pose.eastM;
+                      lastFeaturePhotoNorth = pose.northM;
+                      break;
+                    }
+                  }
+                } else if (rule.mode === 'at_waypoints' && p.agentPath.length >= 4) {
+                  const pct = computeProgressPct(p.agentPath.length, agentWaypointIdx, false);
+                  for (const bucket of [30, 65, 92]) {
+                    if (pct >= bucket && !waypointPhotoBuckets.has(bucket)) {
+                      waypointPhotoBuckets.add(bucket);
+                      triggerLabel = rule.label || `საკონტროლო წერტილი (${bucket}%)`;
+                      break;
+                    }
+                  }
+                  if (triggerLabel) break;
+                }
+              }
+
+              if (triggerLabel) {
+                photoPauseRemainingSec = 0.72;
+                activeStopPhoto = { label: triggerLabel, captured: false };
+                emitEvent('photo', `ვჩერდები ფოტოს გადასაღებად (${triggerLabel})`, 0);
+              }
+            }
+
+            if (Math.abs(lastControlThrottle) > 0.25 && Math.abs(pose.speedMps) < 0.25 && photoPauseRemainingSec <= 0) {
               stuckTimerSec += 0.1;
-            } else {
+            } else if (photoPauseRemainingSec <= 0) {
               stuckTimerSec = 0;
             }
 
             if (agentOut.reachedGoal) {
               lastControlThrottle = 0;
               lastControlSteer = 0;
-              emitEvent('done', 'მიზანი მიღწეულია — მისია დასრულდა', 0);
+              const isMultiLeg = Boolean(p.plannedLegs && p.plannedLegs.length > 0);
+              const isLastMultiLeg =
+                isMultiLeg && (p.activeLegIndex ?? 0) >= p.plannedLegs!.length - 1;
+              const finalDone = !isMultiLeg || isLastMultiLeg;
+              if (!goalNotified) {
+                goalNotified = true;
+                lunarAudio.playGoalReached();
+                callbacksRef.current.onGoalReached();
+              }
               callbacksRef.current.onAgentStateChange({
-                active: false,
-                completed: true,
+                active: !finalDone,
+                completed: finalDone,
                 progressPct: 100,
+                legProgressPct: 100,
+                legActualDistanceKm: legActualMeters / 1000,
+                legMaxSlopeDeg,
+                legCollisions,
+                legReplans,
                 globalDistanceKm: agentGlobalDistKm,
                 actualDistanceKm: agentActualMeters / 1000,
                 localDetours: agentDetours,
@@ -1584,6 +2030,11 @@ export function MissionDrive3DView({
                   active: false,
                   completed: false,
                   progressPct: computeProgressPct(p.agentPath.length, agentWaypointIdx, false),
+                  legProgressPct: computeProgressPct(p.agentPath.length, agentWaypointIdx, false),
+                  legActualDistanceKm: legActualMeters / 1000,
+                  legMaxSlopeDeg,
+                  legCollisions,
+                  legReplans,
                   globalDistanceKm: agentGlobalDistKm,
                   actualDistanceKm: agentActualMeters / 1000,
                   localDetours: agentDetours,
@@ -1614,6 +2065,7 @@ export function MissionDrive3DView({
 
                 if (replan.found && replan.path.length > 0) {
                   agentReplans++;
+                  legReplans++;
                   agentWaypointIdx = 0;
                   const reasonText = agentOut.blockedByForbidden
                     ? `გადავგეგმე მარშრუტი (#${agentReplans}) ციცაბო ფერდობის არიდებით`
@@ -1653,8 +2105,23 @@ export function MissionDrive3DView({
             }
           }
 
-          throttle = lastControlThrottle;
-          steer = lastControlSteer;
+          if (photoPauseRemainingSec > 0) {
+            photoPauseRemainingSec = Math.max(0, photoPauseRemainingSec - dt);
+            throttle = 0;
+            steer = 0;
+            if (activeStopPhoto && !activeStopPhoto.captured && (Math.abs(pose.speedMps) < 0.85 || photoPauseRemainingSec <= 0.3)) {
+              activeStopPhoto.captured = true;
+              if (!pendingManualCapture) {
+                pendingManualCapture = { trigger: 'scheduled', label: activeStopPhoto.label };
+              }
+            }
+            if (photoPauseRemainingSec <= 0) {
+              activeStopPhoto = null;
+            }
+          } else {
+            throttle = lastControlThrottle;
+            steer = lastControlSteer;
+          }
         }
       }
 
@@ -1711,6 +2178,7 @@ export function MissionDrive3DView({
             isRockBlocked = true;
             if (p.autoAgentActive) {
               agentCollisions++;
+              legCollisions++;
               emitEvent('collision', 'დაფიქსირდა სტატისტიკურ ქვასთან კონტაქტი', 500);
             }
             lunarAudio.playCollision();
@@ -1726,8 +2194,12 @@ export function MissionDrive3DView({
           lastSafePose = outcome.lastSafePose;
           totalDistanceMeters += outcome.stepDistanceMeters;
 
-          if (p.autoAgentActive) {
+          if (p.autoAgentActive && !p.pauseExecution) {
             agentActualMeters += outcome.stepDistanceMeters;
+            legActualMeters += outcome.stepDistanceMeters;
+            if (outcome.slopeDeg > legMaxSlopeDeg) {
+              legMaxSlopeDeg = outcome.slopeDeg;
+            }
             if (agentDetourActive) {
               agentDetourMeters += outcome.stepDistanceMeters;
             }
@@ -1737,6 +2209,7 @@ export function MissionDrive3DView({
             isSlopeBlocked = true;
             if (p.autoAgentActive) {
               agentCollisions++;
+              legCollisions++;
               emitEvent(
                 'collision',
                 `დაფიქსირდა აკრძალული დახრილობა (${outcome.slopeDeg.toFixed(1)}° ≥ ${p.forbiddenDeg}°)`,
@@ -1771,9 +2244,12 @@ export function MissionDrive3DView({
           );
         }
 
-        if (p.goalCell && !goalNotified) {
+        if (p.goalCell && !goalNotified && !(p.autoAgentActive && p.pauseExecution)) {
           const gm = patchCellToWorldMeters(p.patchGrid, p.goalCell);
-          if (Math.hypot(pose.eastM - gm.eastM, pose.northM - gm.northM) <= 24) {
+          const reachRadiusM = p.autoAgentActive
+            ? Math.max(12, Math.min(18, p.patchGrid.cellMeters * 1.05))
+            : 24;
+          if (Math.hypot(pose.eastM - gm.eastM, pose.northM - gm.northM) <= reachRadiusM) {
             goalNotified = true;
             lunarAudio.playGoalReached();
             callbacksRef.current.onGoalReached();
@@ -1843,6 +2319,11 @@ export function MissionDrive3DView({
         wheelDeltas,
         dt || 0.016
       );
+      roverRig.root.updateMatrixWorld(true);
+      roverRig.mastCameraMount.getWorldPosition(_mastWorldPos);
+      roverRig.mastCameraMount.getWorldQuaternion(_mastWorldQuat);
+      mastCamera.position.copy(_mastWorldPos);
+      mastCamera.quaternion.copy(_mastWorldQuat);
 
       // Persistent wheel tracks behind moving rover
       if (
@@ -1920,6 +2401,9 @@ export function MissionDrive3DView({
         );
         camera.position.lerpVectors(startPos, _camGoal, ease);
         camera.lookAt(pose.eastM + fwdE * 4, roverY + 1.1, -(pose.northM + fwdN * 4));
+      } else if (p.cameraMode === 'mast') {
+        camera.position.copy(mastCamera.position);
+        camera.quaternion.copy(mastCamera.quaternion);
       } else if (p.cameraMode === 'cockpit') {
         roverRig.cockpitAnchor.getWorldPosition(_cockpitWorldPos);
         _cockpitLookWorld
@@ -2013,10 +2497,16 @@ export function MissionDrive3DView({
 
       if (p.autoAgentActive && nowMs - lastAgentPushMs > 180) {
         lastAgentPushMs = nowMs;
+        const pct = computeProgressPct(p.agentPath.length, agentWaypointIdx, false);
         callbacksRef.current.onAgentStateChange({
           active: true,
           completed: false,
-          progressPct: computeProgressPct(p.agentPath.length, agentWaypointIdx, false),
+          progressPct: pct,
+          legProgressPct: pct,
+          legActualDistanceKm: legActualMeters / 1000,
+          legMaxSlopeDeg,
+          legCollisions,
+          legReplans,
           globalDistanceKm: agentGlobalDistKm,
           actualDistanceKm: agentActualMeters / 1000,
           localDetours: agentDetours,
@@ -2029,8 +2519,30 @@ export function MissionDrive3DView({
         });
       }
 
+      if (dt > 0 && !(p.autoAgentActive && p.pauseExecution)) {
+        missionElapsedRunSec += dt;
+      }
+
       const curW = mount.clientWidth || window.innerWidth;
       const curH = mount.clientHeight || window.innerHeight;
+      const skyOccludedCheck = (camRef: THREE.PerspectiveCamera) => (dirWorld: THREE.Vector3) => {
+        if (dirWorld.y < -0.025) return true;
+        const camE = camRef.position.x;
+        const camN = -camRef.position.z;
+        const camY = camRef.position.y;
+        for (const dist of [40, 110, 240, 520, 960]) {
+          const hGround = sampleVisualSurfaceHeightMeters(
+            effCtx,
+            camE + dirWorld.x * dist,
+            camN - dirWorld.z * dist
+          );
+          if (hGround > camY + dirWorld.y * dist + 0.3) {
+            return true;
+          }
+        }
+        return false;
+      };
+
       const skyLabels = skyEnv.update({
         camera,
         viewportWidth: curW,
@@ -2039,27 +2551,192 @@ export function MissionDrive3DView({
         ephemeris: p.ephemeris,
         skySettings: p.skySettings,
         sunDirWorldOverride: p.skySettings.autoSunFromTime ? undefined : _sunDirLocal,
-        isDirOccluded: (dirWorld) => {
-          if (dirWorld.y < -0.025) return true;
-          const camE = camera.position.x;
-          const camN = -camera.position.z;
-          const camY = camera.position.y;
-          for (const dist of [40, 110, 240, 520, 960]) {
-            const hGround = sampleVisualSurfaceHeightMeters(
-              effCtx,
-              camE + dirWorld.x * dist,
-              camN - dirWorld.z * dist
-            );
-            if (hGround > camY + dirWorld.y * dist + 0.3) {
-              return true;
-            }
-          }
-          return false;
-        },
+        isDirOccluded: skyOccludedCheck(camera),
       });
       skyOverlayPoolRef.current?.update(skyLabels);
 
       renderer.render(scene, camera);
+
+      // Periodic track CSV sample
+      if (nowMs - lastTrackSampleMs >= 1400 && (Math.abs(pose.speedMps) > 0.25 || lastTrackSampleMs === 0)) {
+        lastTrackSampleMs = nowMs;
+        const tSlope = sampleRealSlopeInfo(effCtx, pose.eastM, pose.northM);
+        const tPos = eastNorthToLatLon(
+          effCtx.landingLatDeg,
+          effCtx.landingLonDeg,
+          pose.eastM,
+          pose.northM,
+          effCtx.meta.radiusKm
+        );
+        const tElev = sampleRealDemHeightMeters(effCtx, pose.eastM, pose.northM);
+        const headingDeg = (((-pose.yawRad * 180) / Math.PI) % 360 + 360) % 360;
+        callbacksRef.current.onTrackSample?.({
+          timeUtc: formatUtcTimestamp(p.skySettings.timeMs),
+          elapsedSec: Number(missionElapsedRunSec.toFixed(1)),
+          latDeg: Number(tPos.latDeg.toFixed(6)),
+          lonDeg: Number(tPos.lonDeg.toFixed(6)),
+          heightMeters: Number(tElev.toFixed(2)),
+          slopeDeg: Number(tSlope.slopeDeg.toFixed(2)),
+          speedMps: Number(Math.abs(pose.speedMps).toFixed(2)),
+          headingDeg: Number(headingDeg.toFixed(1)),
+        });
+      }
+
+      // Dedicated offscreen Mast Camera capture (zero HUD, full 1920x1080 or 1280x720 mobile)
+      const capReq = pendingManualCapture;
+      if (capReq && !photoCaptureBusy) {
+        pendingManualCapture = null;
+        photoCaptureBusy = true;
+        const capRes = getPhotoCaptureResolution(curW, p.quality);
+        const prevConeVis = sensorConeMesh.visible;
+        const prevPinVis = sensorPinInstances.visible;
+        const prevRouteVis = routeMesh.visible;
+        const prevBeaconVis = beaconGroup.visible;
+        const prevLegsVis = legsGroup.visible;
+        const prevWpMarkersVis = waypointMarkersGroup.visible;
+
+        try {
+          sensorConeMesh.visible = false;
+          sensorPinInstances.visible = false;
+          routeMesh.visible = false;
+          beaconGroup.visible = false;
+          legsGroup.visible = false;
+          waypointMarkersGroup.visible = false;
+
+          skyEnv.update({
+            camera: mastCamera,
+            viewportWidth: capRes.width,
+            viewportHeight: capRes.height,
+            pixelRatio: 1,
+            ephemeris: p.ephemeris,
+            skySettings: p.skySettings,
+            sunDirWorldOverride: p.skySettings.autoSunFromTime ? undefined : _sunDirLocal,
+            isDirOccluded: skyOccludedCheck(mastCamera),
+          });
+
+          const rawRgba = mastRenderRig.renderSceneToRgba(
+            scene,
+            mastCamera,
+            capRes.width,
+            capRes.height,
+            renderer.toneMappingExposure
+          );
+          const pixelsCopy = new Uint8Array(rawRgba);
+
+          // Short sound-free shutter flash
+          setShowShutterFlash(true);
+          window.setTimeout(() => {
+            if (!disposed) setShowShutterFlash(false);
+          }, 160);
+
+          const cSlope = sampleRealSlopeInfo(effCtx, pose.eastM, pose.northM);
+          const cPr = computeRoverPitchRollDeg(
+            cSlope.gradEast,
+            cSlope.gradNorth,
+            pose.yawRad
+          );
+          const cLatLon = eastNorthToLatLon(
+            effCtx.landingLatDeg,
+            effCtx.landingLonDeg,
+            pose.eastM,
+            pose.northM,
+            effCtx.meta.radiusKm
+          );
+          const cElev = sampleRealDemHeightMeters(effCtx, pose.eastM, pose.northM);
+          const cHeadingDeg = (((-pose.yawRad * 180) / Math.PI) % 360 + 360) % 360;
+          const sunElevDeg = p.skySettings.autoSunFromTime
+            ? p.ephemeris.sun.altitudeDeg
+            : p.sunAngleDeg;
+
+          photoSeqCounter += 1;
+          const seqNow = photoSeqCounter;
+          const photoId = `img_${seqNow.toString().padStart(3, '0')}_${Date.now().toString(36)}`;
+
+          void composeCaptionedMastPhoto({
+            rgbaBottomUp: pixelsCopy,
+            width: capRes.width,
+            height: capRes.height,
+            photoId,
+            meta: {
+              missionId: p.activeMissionId,
+              sequence: seqNow,
+              siteLabel: p.siteLabel,
+              simTimeMs: p.skySettings.timeMs,
+              latDeg: cLatLon.latDeg,
+              lonDeg: cLatLon.lonDeg,
+              heightMeters: cElev,
+              headingDeg: cHeadingDeg,
+              pitchDeg: cPr.pitchDeg,
+              rollDeg: cPr.rollDeg,
+              slopeDeg: cSlope.slopeDeg,
+              sunElevationDeg: sunElevDeg,
+              trigger: capReq.trigger,
+              label: capReq.label || `კადრი #${seqNow}`,
+              inSite5m: isPointInSite5m(effCtx, pose.eastM, pose.northM),
+              inSouthPole80m: p.inSouthPole80m,
+              illustrativeDetailEnabled: p.illustrativeDetailEnabled,
+            },
+          })
+            .then((storedPhoto) => {
+              if (!disposed) {
+                callbacksRef.current.onPhotoCaptured?.(storedPhoto);
+              }
+            })
+            .catch((err) => {
+              if (!disposed) {
+                callbacksRef.current.onPhotoError?.(
+                  err instanceof Error ? err.message : 'ფოტოს შენახვა ვერ მოხერხდა.'
+                );
+              }
+            })
+            .finally(() => {
+              photoCaptureBusy = false;
+            });
+        } catch (err) {
+          photoCaptureBusy = false;
+          callbacksRef.current.onPhotoError?.(
+            err instanceof Error ? err.message : 'კადრის რენდერი ვერ მოხერხდა.'
+          );
+        } finally {
+          sensorConeMesh.visible = prevConeVis;
+          sensorPinInstances.visible = prevPinVis;
+          routeMesh.visible = prevRouteVis;
+          beaconGroup.visible = prevBeaconVis;
+          legsGroup.visible = prevLegsVis;
+          waypointMarkersGroup.visible = prevWpMarkersVis;
+        }
+      } else if (
+        p.pipEnabled &&
+        pipCanvasRef.current &&
+        nowMs - lastPipRenderMs >= (isSoftwareGl ? 180 : 80)
+      ) {
+        lastPipRenderMs = nowMs;
+        const pipCanvas = pipCanvasRef.current;
+        const pipW = pipCanvas.width;
+        const pipH = pipCanvas.height;
+        const pipCtx = pipCanvas.getContext('2d');
+        if (pipCtx) {
+          skyEnv.update({
+            camera: mastCamera,
+            viewportWidth: pipW,
+            viewportHeight: pipH,
+            pixelRatio: 1,
+            ephemeris: p.ephemeris,
+            skySettings: p.skySettings,
+            sunDirWorldOverride: p.skySettings.autoSunFromTime ? undefined : _sunDirLocal,
+            isDirOccluded: skyOccludedCheck(mastCamera),
+          });
+          const pipRgba = mastRenderRig.renderSceneToRgba(
+            scene,
+            mastCamera,
+            pipW,
+            pipH,
+            renderer.toneMappingExposure
+          );
+          flipGlRgbaToCanvas(pipRgba, pipW, pipH, pipCtx);
+        }
+      }
+
       if (isSoftwareGl) {
         afterDraw(tick);
       } else {
@@ -2099,11 +2776,13 @@ export function MissionDrive3DView({
       dustGeo.dispose();
       dustMat.dispose();
       skyEnv.dispose();
+      mastRenderRig.dispose();
       routeMesh.geometry.dispose();
       if (routeGeo && routeGeo !== routeMesh.geometry) {
         routeGeo.dispose();
       }
       routeMat.dispose();
+      disposeMultiWaypointMeshes();
       beaconRingGeo.dispose();
       beaconRingMat.dispose();
       beaconBeamGeo.dispose();
@@ -2124,6 +2803,56 @@ export function MissionDrive3DView({
         }`}
       />
       <SkyAnnotationsLayer poolRef={skyOverlayPoolRef} />
+
+      {/* Mast Camera Picture-in-Picture (PiP) HUD Preview — toggle with V */}
+      {pipEnabled && (
+        <div className="pointer-events-auto absolute bottom-[252px] sm:bottom-[198px] lg:bottom-14 right-2 sm:right-2.5 z-15 border border-[#8C8A86]/50 bg-[#05070D]/92 w-[136px] sm:w-[200px] lg:w-[224px] shadow-none">
+          <div className="flex items-center justify-between gap-1 px-1.5 py-0.5 border-b border-[#8C8A86]/25 text-[9px] sm:text-[10px] font-mono text-[#E8EEF5]">
+            <span className="truncate text-[#5FD0C5]">MAST CAM [V]</span>
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                onClick={() => captureFnRef.current?.('manual', 'ანძის კადრი')}
+                className="px-1 py-0.5 border border-[#F2A541]/60 text-[#F2A541] hover:bg-[#F2A541] hover:text-[#05070D] cursor-pointer"
+                title="ფოტოს გადაღება [P]"
+              >
+                [P]
+              </button>
+              {onTogglePip && (
+                <button
+                  type="button"
+                  onClick={onTogglePip}
+                  className="px-1 text-[#8C8A86] hover:text-[#E8EEF5] cursor-pointer"
+                  aria-label="PiP კამერის დამალვა"
+                  title="PiP გამორთვა [V]"
+                >
+                  ×
+                </button>
+              )}
+            </div>
+          </div>
+          <canvas
+            ref={pipCanvasRef}
+            width={224}
+            height={126}
+            onClick={() => captureFnRef.current?.('manual', 'ანძის კადრი')}
+            className="block w-full aspect-video bg-[#020308] cursor-pointer"
+            title="დააწკაპუნეთ კადრის გადასაღებად [P]"
+          />
+          <p className="px-1.5 py-0.5 text-[8px] sm:text-[9px] text-[#8C8A86] truncate">
+            სიმულაცია · 3D ანძის ხედი
+          </p>
+        </div>
+      )}
+
+      {/* Sound-free Camera Shutter Flash */}
+      {showShutterFlash && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-0 z-30 bg-[#E8EEF5]/70 transition-opacity duration-150"
+        />
+      )}
+
       {showRedFlash && (
         <div
           aria-hidden="true"

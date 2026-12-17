@@ -113,3 +113,91 @@ test('saveMissionReport retains at most 10 reports in localStorage order and cle
   clearMissionReports(storage);
   assert.deepEqual(loadMissionReports(storage), []);
 });
+
+test('buildDeterministicReport lists captured photos with triggers and simulation honesty caption', () => {
+  const log = makeRunLog({
+    missionId: 'mis_photo_rep',
+    photosCount: 2,
+    photos: [
+      {
+        id: 'ph_1',
+        sequence: 1,
+        timeUtc: '2026-12-17 08:10:00 UTC',
+        latDeg: -89.45,
+        lonDeg: -137.3,
+        heightMeters: -1200,
+        slopeDeg: 4.2,
+        trigger: 'scheduled',
+        label: 'კრატერის კიდე',
+      },
+      {
+        id: 'ph_2',
+        sequence: 2,
+        timeUtc: '2026-12-17 08:12:00 UTC',
+        latDeg: -89.452,
+        lonDeg: -137.304,
+        heightMeters: -1198,
+        slopeDeg: 7.0,
+        trigger: 'manual',
+        label: 'ბორცვი',
+      },
+    ],
+  });
+  const rec = createReportRecord({ runLog: log, aiGenerated: false });
+  assert.equal(rec.photosCount, 2);
+  assert.equal(rec.missionId, 'mis_photo_rep');
+  assert.match(rec.agentReportText, /ფოტოები: 2 კადრი/);
+  assert.match(rec.agentReportText, /კრატერის კიდე/);
+  assert.match(rec.agentReportText, /სიმულაცია: 3D სცენის კადრი, არა ნამდვილი ფოტო/);
+});
+
+test('buildDeterministicReport includes visitedOrder, returnToStart, and per-leg statuses when interrupted', () => {
+  const log = makeRunLog({
+    visitedOrder: ['A', 'B', 'C'],
+    returnToStart: true,
+    legs: [
+      {
+        legIndex: 0,
+        fromLetter: 'A',
+        toLetter: 'B',
+        fromLabel: 'სტარტი',
+        toLabel: 'ბორცვი B',
+        colorHex: '#5FD0C5',
+        status: 'completed',
+        plannedDistanceKm: 0.4,
+        actualDistanceKm: 0.42,
+        plannedMaxSlopeDeg: 10,
+        actualMaxSlopeDeg: 11.5,
+        elapsedSec: 12,
+        collisions: 0,
+        replans: 0,
+        photosCount: 1,
+      },
+      {
+        legIndex: 1,
+        fromLetter: 'B',
+        toLetter: 'C',
+        fromLabel: 'ბორცვი B',
+        toLabel: 'კრატერი C',
+        colorHex: '#F2A541',
+        status: 'skipped',
+        failureReason: 'მომხმარებელმა გამოტოვა ეტაპი',
+        plannedDistanceKm: 0.6,
+        actualDistanceKm: 0.25,
+        plannedMaxSlopeDeg: 16,
+        actualMaxSlopeDeg: 14.2,
+        elapsedSec: 8.5,
+        collisions: 0,
+        replans: 1,
+        photosCount: 0,
+      },
+    ],
+  });
+
+  const rec = createReportRecord({ runLog: log, aiGenerated: false });
+  assert.match(rec.whatWentWrong, /B→C \(გამოტოვებული: მომხმარებელმა გამოტოვა ეტაპი\)/);
+  assert.match(rec.agentReportText, /მონახულებული წერტილები: A → B → C \(საწყისთან დაბრუნებით\)/);
+  assert.match(rec.agentReportText, /მარშრუტის ეტაპები \(2\):/);
+});
+
+

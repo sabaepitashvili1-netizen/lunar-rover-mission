@@ -15,6 +15,156 @@ export interface AgentTraceEntry {
   result: Record<string, unknown>;
 }
 
+export type PhotoTriggerKind = 'manual' | 'scheduled' | 'agent';
+
+export type PhotoScheduleMode = 'every_km' | 'at_features' | 'at_waypoints';
+
+export type PhotoFeatureTarget = 'crater_edge' | 'ridge' | 'rock' | 'hill';
+
+export interface PhotoScheduleRule {
+  id: string;
+  mode: PhotoScheduleMode;
+  everyKm?: number;
+  features?: PhotoFeatureTarget[];
+  label?: string;
+}
+
+export interface RoverPhotoSidecar {
+  id: string;
+  missionId: string;
+  sequence: number;
+  timeUtc: string;
+  simTimeMs: number;
+  latDeg: number;
+  lonDeg: number;
+  heightMeters: number;
+  headingDeg: number;
+  pitchDeg: number;
+  rollDeg: number;
+  slopeDeg: number;
+  sunElevationDeg: number;
+  trigger: PhotoTriggerKind;
+  label: string;
+  camera: {
+    mount: 'mast_stereo';
+    width: number;
+    height: number;
+    fovDeg: number;
+  };
+  dataProducts: string[];
+  honestyNotice: string;
+}
+
+export interface MissionPhotoSummary {
+  id: string;
+  sequence: number;
+  timeUtc: string;
+  latDeg: number;
+  lonDeg: number;
+  heightMeters: number;
+  slopeDeg: number;
+  trigger: PhotoTriggerKind;
+  label: string;
+}
+
+export interface StoredMissionPhoto {
+  id: string;
+  missionId: string;
+  sidecar: RoverPhotoSidecar;
+  imageBlob: Blob;
+  thumbnailDataUrl?: string;
+}
+
+export interface TrackSampleRow {
+  timeUtc: string;
+  elapsedSec: number;
+  latDeg: number;
+  lonDeg: number;
+  heightMeters: number;
+  slopeDeg: number;
+  speedMps: number;
+  headingDeg: number;
+}
+
+export type WaypointActionKind = 'none' | 'photo' | 'wait';
+
+export interface MissionWaypoint {
+  id: string;
+  letter: string; // 'A'..'H'
+  label: string;
+  cell: Point;
+  latDeg: number;
+  lonDeg: number;
+  action: WaypointActionKind;
+  waitSec?: number;
+  isStart?: boolean;
+}
+
+export interface PlannedMissionLeg {
+  index: number;
+  fromId: string;
+  toId: string;
+  fromLetter: string;
+  toLetter: string;
+  fromLabel: string;
+  toLabel: string;
+  colorHex: string;
+  found: boolean;
+  reason?: string;
+  path: Point[];
+  distanceKm: number;
+  distanceMeters: number;
+  maxSlopeDeg: number;
+  riskScore: number;
+  estimatedTimeSec: number;
+  exploredCount: number;
+  uphillMeters: number;
+  craterRimsAvoided: number;
+  stepSlopesDeg: number[];
+  isReturnLeg?: boolean;
+}
+
+export type LegExecutionStatus =
+  | 'pending'
+  | 'active'
+  | 'completed'
+  | 'skipped'
+  | 'stopped'
+  | 'failed';
+
+export interface LegExecutionRecord {
+  legIndex: number;
+  fromLetter: string;
+  toLetter: string;
+  fromLabel: string;
+  toLabel: string;
+  colorHex?: string;
+  status: LegExecutionStatus;
+  failureReason?: string;
+  plannedDistanceKm: number;
+  actualDistanceKm: number;
+  plannedMaxSlopeDeg: number;
+  actualMaxSlopeDeg: number;
+  elapsedSec: number;
+  collisions: number;
+  replans: number;
+  photosCount: number;
+}
+
+export interface WaypointOptimizationResult {
+  orderedIds: string[];
+  originalDistanceKm: number;
+  optimizedDistanceKm: number;
+  savedDistanceKm: number;
+  originalCost: number;
+  optimizedCost: number;
+  algorithm: 'brute_force' | 'nearest_neighbor';
+  fixedEnd: boolean;
+  returnToStart: boolean;
+  costMode: PlanningMode;
+  explanationKa: string;
+}
+
 export interface MissionPlan {
   status: 'ready' | 'refused' | 'clarification';
   taskText: string;
@@ -26,6 +176,13 @@ export interface MissionPlan {
     rockMarginM: number;
     mode: PlanningMode;
   };
+  photoSchedule?: PhotoScheduleRule[];
+  waypoints?: MissionWaypoint[];
+  legs?: PlannedMissionLeg[];
+  returnToStart?: boolean;
+  optimization?: WaypointOptimizationResult | null;
+  totalEstimatedTimeSec?: number;
+  unreachableLegIndex?: number | null;
   steps: string[];
   path: Point[];
   lengthKm: number;
@@ -48,6 +205,7 @@ export type RunEventKind =
   | 'crater'
   | 'slope'
   | 'replan'
+  | 'photo'
   | 'collision'
   | 'stop'
   | 'done'
@@ -60,6 +218,7 @@ export interface RunEventEntry {
 }
 
 export interface MissionRunLog {
+  missionId?: string;
   taskText: string;
   siteLabel: string;
   outcome: 'completed' | 'stopped' | 'failed';
@@ -74,6 +233,13 @@ export interface MissionRunLog {
   replans: number;
   rocksAvoided: number;
   craterRimsAvoided: number;
+  photosCount?: number;
+  photos?: MissionPhotoSummary[];
+  trackSamples?: TrackSampleRow[];
+  waypoints?: MissionWaypoint[];
+  legs?: LegExecutionRecord[];
+  visitedOrder?: string[];
+  returnToStart?: boolean;
   planPath: Point[];
   actualPath: Point[];
   gridSize: number;
@@ -91,6 +257,7 @@ export type MissionVerdictKind =
 
 export interface MissionReportRecord {
   id: string;
+  missionId?: string;
   createdAtIso: string;
   runLog: MissionRunLog;
   verdictKind: MissionVerdictKind;
@@ -99,6 +266,13 @@ export interface MissionReportRecord {
   statisticalRocksNote: string;
   agentReportText: string;
   aiGenerated: boolean;
+  photosCount?: number;
+  photos?: MissionPhotoSummary[];
+  trackSamples?: TrackSampleRow[];
+  waypoints?: MissionWaypoint[];
+  legs?: LegExecutionRecord[];
+  visitedOrder?: string[];
+  returnToStart?: boolean;
 }
 
 export interface RunMetrics {

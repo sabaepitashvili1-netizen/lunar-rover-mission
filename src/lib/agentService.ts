@@ -6,11 +6,31 @@ import {
   type Point,
 } from './astar.ts';
 import type {
+  LegExecutionRecord,
+  MissionPhotoSummary,
   MissionPlan,
   MissionReportRecord,
   MissionRunLog,
+  MissionWaypoint,
+  PhotoFeatureTarget,
+  PhotoScheduleMode,
+  PhotoScheduleRule,
+  PlannedMissionLeg,
+  WaypointActionKind,
+  WaypointOptimizationResult,
 } from '../types/mission.ts';
 import { createReportRecord } from './missionHistory.ts';
+import {
+  MAX_WAYPOINTS,
+  assignWaypointLetters,
+  createStartWaypoint,
+  createWaypointFromCell,
+  formatDurationKa,
+  optimizeWaypointOrder,
+  planMultiLegMission,
+  removeWaypointById,
+  reorderWaypoints,
+} from './multiWaypoint.ts';
 import { validateTerrainJson, type TerrainData } from './terrain.ts';
 import { analyzeTerrainFeatures, resolveGoalSpec } from './terrainFeatures.ts';
 
@@ -43,6 +63,20 @@ export interface AgentActionBundle {
     reason?: string;
   };
   driveCommand?: 'start' | 'stop' | 'none';
+  photoRequests?: Array<{ label: string }>;
+  photoSchedule?: PhotoScheduleRule[];
+  waypoints?: MissionWaypoint[];
+  returnToStart?: boolean;
+  multiLegPlan?: {
+    legs: PlannedMissionLeg[];
+    totalDistanceKm: number;
+    totalEstimatedTimeSec: number;
+    maxSlopeDeg: number;
+    overallRiskScore: number;
+    allReachable: boolean;
+    unreachableLegIndex: number | null;
+    optimization?: WaypointOptimizationResult | null;
+  };
 }
 
 export interface AgentLastRunSummary {
@@ -80,7 +114,11 @@ export interface AgentRoverState {
   rocksAvoided: number;
   craterRimsAvoided: number;
   terrain: TerrainData;
+  photosSummary?: MissionPhotoSummary[];
   lastRunSummary?: AgentLastRunSummary | null;
+  waypoints?: MissionWaypoint[];
+  returnToStart?: boolean;
+  fixedEnd?: boolean;
 }
 
 export type AgentRequestPhase = 'plan' | 'report' | 'execute';
@@ -271,10 +309,49 @@ export function validateAgentRequestPayload(
     };
   }
 
+  const rawPhotos = Array.isArray(rs.photosSummary) ? rs.photosSummary : [];
+  const photosSummary: MissionPhotoSummary[] = rawPhotos
+    .slice(0, 120)
+    .filter((p): p is Record<string, unknown> => Boolean(p) && typeof p === 'object')
+    .map((p, idx) => ({
+      id: typeof p.id === 'string' ? p.id.slice(0, 80) : `photo_${idx + 1}`,
+      sequence: Math.round(num(p.sequence, idx + 1, 1, 9999)),
+      timeUtc: typeof p.timeUtc === 'string' ? p.timeUtc.slice(0, 40) : '',
+      latDeg: num(p.latDeg, 0, -90, 90),
+      lonDeg: num(p.lonDeg, 0, -180, 180),
+      heightMeters: num(p.heightMeters, 0, -15000, 15000),
+      slopeDeg: num(p.slopeDeg, 0, 0, 90),
+      trigger:
+        p.trigger === 'scheduled' || p.trigger === 'agent' || p.trigger === 'manual'
+          ? p.trigger
+          : 'manual',
+      label: typeof p.label === 'string' ? p.label.slice(0, 120) : 'კადრი',
+    }));
+
   let runLog: MissionRunLog | null = null;
   if (obj.runLog && typeof obj.runLog === 'object') {
     const rl = obj.runLog as Record<string, unknown>;
+    const rlPhotos: MissionPhotoSummary[] = Array.isArray(rl.photos)
+      ? rl.photos
+          .slice(0, 120)
+          .filter((p): p is Record<string, unknown> => Boolean(p) && typeof p === 'object')
+          .map((p, idx) => ({
+            id: typeof p.id === 'string' ? p.id.slice(0, 80) : `photo_${idx + 1}`,
+            sequence: Math.round(num(p.sequence, idx + 1, 1, 9999)),
+            timeUtc: typeof p.timeUtc === 'string' ? p.timeUtc.slice(0, 40) : '',
+            latDeg: num(p.latDeg, 0, -90, 90),
+            lonDeg: num(p.lonDeg, 0, -180, 180),
+            heightMeters: num(p.heightMeters, 0, -15000, 15000),
+            slopeDeg: num(p.slopeDeg, 0, 0, 90),
+            trigger:
+              p.trigger === 'scheduled' || p.trigger === 'agent' || p.trigger === 'manual'
+                ? p.trigger
+                : 'manual',
+            label: typeof p.label === 'string' ? p.label.slice(0, 120) : 'კადრი',
+          }))
+      : [];
     runLog = {
+      missionId: typeof rl.missionId === 'string' ? rl.missionId.slice(0, 80) : undefined,
       taskText: typeof rl.taskText === 'string' ? rl.taskText.slice(0, 800) : message,
       siteLabel:
         typeof rl.siteLabel === 'string' && rl.siteLabel.trim()
@@ -298,6 +375,8 @@ export function validateAgentRequestPayload(
       replans: Math.round(num(rl.replans, 0, 0, 9999)),
       rocksAvoided: Math.round(num(rl.rocksAvoided, 0, 0, 9999)),
       craterRimsAvoided: Math.round(num(rl.craterRimsAvoided, 0, 0, 9999)),
+      photosCount: Math.round(num(rl.photosCount, rlPhotos.length, 0, 500)),
+      photos: rlPhotos,
       planPath: Array.isArray(rl.planPath)
         ? rl.planPath.filter((p): p is Point => isPointLike(p, terrain.size))
         : [],
@@ -308,6 +387,74 @@ export function validateAgentRequestPayload(
       cellMeters: terrain.cellMeters,
       heights: [],
       goalCell: isPointLike(rl.goalCell, terrain.size) ? rl.goalCell : goalCell,
+      waypoints: Array.isArray(rl.waypoints)
+        ? assignWaypointLetters(
+            rl.waypoints
+              .slice(0, MAX_WAYPOINTS)
+              .filter(
+                (w): w is Record<string, unknown> =>
+                  Boolean(w) && typeof w === 'object' && isPointLike((w as { cell?: unknown }).cell, terrain.size)
+              )
+              .map((w, idx) => ({
+                id: typeof w.id === 'string' ? w.id.slice(0, 60) : `wp_${idx}`,
+                letter: typeof w.letter === 'string' ? w.letter.slice(0, 4) : String.fromCharCode(65 + idx),
+                label: typeof w.label === 'string' ? w.label.slice(0, 120) : `წერტილი ${idx + 1}`,
+                cell: w.cell as Point,
+                latDeg: num(w.latDeg, 0, -90, 90),
+                lonDeg: num(w.lonDeg, 0, -180, 180),
+                action:
+                  w.action === 'photo' || w.action === 'wait' || w.action === 'none'
+                    ? w.action
+                    : 'none',
+                waitSec:
+                  w.action === 'wait' ? Math.round(num(w.waitSec, 5, 1, 120)) : undefined,
+                isStart: idx === 0,
+              }))
+          )
+        : undefined,
+      legs: Array.isArray(rl.legs)
+        ? rl.legs
+            .slice(0, 16)
+            .filter((l): l is Record<string, unknown> => Boolean(l) && typeof l === 'object')
+            .map((l, idx) => ({
+              legIndex: Math.round(num(l.legIndex ?? l.index, idx, 0, 32)),
+              fromLetter: typeof l.fromLetter === 'string' ? l.fromLetter.slice(0, 4) : 'A',
+              toLetter: typeof l.toLetter === 'string' ? l.toLetter.slice(0, 4) : 'B',
+              fromLabel: typeof l.fromLabel === 'string' ? l.fromLabel.slice(0, 120) : '',
+              toLabel: typeof l.toLabel === 'string' ? l.toLabel.slice(0, 120) : '',
+              colorHex: typeof l.colorHex === 'string' ? l.colorHex.slice(0, 16) : '#5FD0C5',
+              status:
+                l.status === 'completed' ||
+                l.status === 'skipped' ||
+                l.status === 'stopped' ||
+                l.status === 'failed' ||
+                l.status === 'active' ||
+                l.status === 'pending'
+                  ? l.status
+                  : 'completed',
+              failureReason:
+                typeof l.failureReason === 'string'
+                  ? l.failureReason.slice(0, 240)
+                  : typeof l.reason === 'string'
+                    ? l.reason.slice(0, 240)
+                    : undefined,
+              plannedDistanceKm: num(l.plannedDistanceKm, 0, 0, 500),
+              actualDistanceKm: num(l.actualDistanceKm, 0, 0, 500),
+              plannedMaxSlopeDeg: num(l.plannedMaxSlopeDeg ?? l.maxSlopeDeg, 0, 0, 90),
+              actualMaxSlopeDeg: num(l.actualMaxSlopeDeg ?? l.maxSlopeDeg, 0, 0, 90),
+              elapsedSec: num(l.elapsedSec, 0, 0, 86400),
+              collisions: Math.round(num(l.collisions, 0, 0, 9999)),
+              replans: Math.round(num(l.replans, 0, 0, 9999)),
+              photosCount: Math.round(num(l.photosCount, 0, 0, 500)),
+            }))
+        : undefined,
+      visitedOrder: Array.isArray(rl.visitedOrder)
+        ? rl.visitedOrder
+            .slice(0, 20)
+            .filter((s): s is string => typeof s === 'string')
+            .map((s) => s.slice(0, 12))
+        : undefined,
+      returnToStart: typeof rl.returnToStart === 'boolean' ? rl.returnToStart : undefined,
       events: Array.isArray(rl.events)
         ? rl.events
             .slice(-40)
@@ -322,6 +469,34 @@ export function validateAgentRequestPayload(
         : [],
     };
   }
+
+  const parsedWaypoints: MissionWaypoint[] | undefined = Array.isArray(rs.waypoints)
+    ? assignWaypointLetters(
+        rs.waypoints
+          .slice(0, MAX_WAYPOINTS)
+          .filter(
+            (w): w is Record<string, unknown> =>
+              Boolean(w) &&
+              typeof w === 'object' &&
+              isPointLike((w as { cell?: unknown }).cell, terrain.size)
+          )
+          .map((w, idx) => ({
+            id: typeof w.id === 'string' && w.id.trim() ? w.id.slice(0, 60) : `wp_${idx + 1}`,
+            letter: typeof w.letter === 'string' ? w.letter.slice(0, 4) : String.fromCharCode(65 + idx),
+            label: typeof w.label === 'string' && w.label.trim() ? w.label.slice(0, 120) : `წერტილი ${idx + 1}`,
+            cell: w.cell as Point,
+            latDeg: num(w.latDeg, num(rs.landingLatDeg, -89.45, -90, 90), -90, 90),
+            lonDeg: num(w.lonDeg, num(rs.landingLonDeg, -137.3, -180, 180), -180, 180),
+            action:
+              w.action === 'photo' || w.action === 'wait' || w.action === 'none'
+                ? w.action
+                : 'none',
+            waitSec:
+              w.action === 'wait' ? Math.round(num(w.waitSec, 5, 1, 120)) : undefined,
+            isStart: idx === 0,
+          }))
+      )
+    : undefined;
 
   return {
     ok: true,
@@ -354,7 +529,11 @@ export function validateAgentRequestPayload(
       rocksAvoided: Math.round(num(rs.rocksAvoided, 0, 0, 9999)),
       craterRimsAvoided: Math.round(num(rs.craterRimsAvoided, 0, 0, 9999)),
       terrain,
+      photosSummary,
       lastRunSummary,
+      waypoints: parsedWaypoints,
+      returnToStart: rs.returnToStart === true,
+      fixedEnd: rs.fixedEnd === true,
     },
   };
 }
@@ -461,6 +640,187 @@ export const AGENT_TOOL_DECLARATIONS = [
       properties: {},
     },
   },
+  {
+    type: 'function',
+    name: 'take_photo',
+    description:
+      'Queues a simulated mast-camera PNG + sidecar JSON capture from the rover current position. Note: captures are 3D simulation renders, never real lunar photos.',
+    parameters: {
+      type: 'object',
+      properties: {
+        label: {
+          type: 'string',
+          description: 'Short Georgian label describing what the frame captures (e.g. "ბორცვის ხედი", "კრატერის კიდე").',
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
+    name: 'schedule_photos',
+    description:
+      'Schedules autonomous rover stops during mission execution to capture mast-camera photos every N km, at terrain features (crater_edge, ridge, rock, hill), or at route waypoints.',
+    parameters: {
+      type: 'object',
+      properties: {
+        mode: {
+          type: 'string',
+          enum: ['every_km', 'at_features', 'at_waypoints'],
+          description: 'Trigger mode for autonomous photo stops.',
+        },
+        everyKm: {
+          type: 'number',
+          description: 'Distance interval in km when mode="every_km" (0.2 to 5.0, e.g. 0.5 or 1).',
+        },
+        features: {
+          type: 'array',
+          items: { type: 'string', enum: ['crater_edge', 'ridge', 'rock', 'hill'] },
+          description: 'Target features when mode="at_features".',
+        },
+        label: {
+          type: 'string',
+          description: 'Optional Georgian caption prefix for scheduled frames.',
+        },
+      },
+      required: ['mode'],
+    },
+  },
+  {
+    type: 'function',
+    name: 'list_photos',
+    description:
+      'Lists simulated mast-camera photos already saved in the active mission folder with coordinates, timestamps, and triggers.',
+    parameters: {
+      type: 'object',
+      properties: {},
+    },
+  },
+  {
+    type: 'function',
+    name: 'add_waypoint',
+    description:
+      'Adds a mission waypoint (B..H, max 8 total including A start) by lat/lon, grid cell (cellX/cellY), named terrain feature (hill, crater_rim, flat, north, south, east, west), or distanceKm, with optional arrival action ("none", "photo", "wait").',
+    parameters: {
+      type: 'object',
+      properties: {
+        lat: { type: 'number', description: 'Target latitude in degrees (-90..90).' },
+        lon: { type: 'number', description: 'Target longitude in degrees (-180..180).' },
+        feature: {
+          type: 'string',
+          description:
+            'Named feature in Georgian or English, e.g. "ბორცვი", "კრატერის კიდე", "ვაკე", "north", "east", "hill".',
+        },
+        distanceKm: { type: 'number', description: 'Target distance in km.' },
+        cellX: { type: 'number', description: 'Optional local grid X index.' },
+        cellY: { type: 'number', description: 'Optional local grid Y index.' },
+        label: { type: 'string', description: 'Optional Georgian waypoint name.' },
+        action: {
+          type: 'string',
+          enum: ['none', 'photo', 'wait'],
+          description: 'Action to execute upon arriving at this waypoint.',
+        },
+        waitSec: {
+          type: 'number',
+          description: 'Wait duration in seconds (1..120) when action="wait".',
+        },
+        insertIndex: {
+          type: 'number',
+          description: 'Optional 1-based insertion index after start A.',
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
+    name: 'remove_waypoint',
+    description: 'Removes a non-start waypoint by its id or letter (e.g. "B", "C") and re-letters the remaining points.',
+    parameters: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'Waypoint id or letter ("B".."H").' },
+      },
+      required: ['id'],
+    },
+  },
+  {
+    type: 'function',
+    name: 'reorder',
+    description: 'Reorders non-start mission waypoints given an ordered array of ids or letters (start A always stays first).',
+    parameters: {
+      type: 'object',
+      properties: {
+        ids: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Ordered waypoint ids or letters (e.g. ["A", "C", "B", "D"]).',
+        },
+      },
+      required: ['ids'],
+    },
+  },
+  {
+    type: 'function',
+    name: 'set_point_action',
+    description: 'Sets the arrival action (none, photo, wait) on a mission waypoint identified by id or letter.',
+    parameters: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'Waypoint id or letter ("A".."H").' },
+        action: { type: 'string', enum: ['none', 'photo', 'wait'] },
+        waitSec: { type: 'number', description: 'Wait duration in seconds (1..120) when action="wait".' },
+      },
+      required: ['id', 'action'],
+    },
+  },
+  {
+    type: 'function',
+    name: 'optimize_order',
+    description:
+      'Optimizes waypoint order on real A* route costs with fixed start A and optional fixedEnd/returnToStart. Exact brute force up to 7 points, nearest-neighbor heuristic at 8 points.',
+    parameters: {
+      type: 'object',
+      properties: {
+        mode: {
+          type: 'string',
+          enum: ['safest', 'balanced', 'fastest'],
+          description: 'Cost criterion for optimization.',
+        },
+        fixedEnd: {
+          type: 'boolean',
+          description: 'Keep the final waypoint fixed at the end.',
+        },
+        returnToStart: {
+          type: 'boolean',
+          description: 'Also return from the final waypoint back to A.',
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
+    name: 'plan_mission',
+    description:
+      'Plans every leg (A->B, B->C, ..., optional return -> A) across the current waypoints list using real-data A* and active constraints.',
+    parameters: {
+      type: 'object',
+      properties: {
+        returnToStart: {
+          type: 'boolean',
+          description: 'Optional override to add return leg from last waypoint back to start A.',
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
+    name: 'start_mission',
+    description:
+      'Starts autonomous leg-by-leg mission execution. Blocked during PLAN phase prior to user approval and blocked if any leg is unsafe/impossible.',
+    parameters: {
+      type: 'object',
+      properties: {},
+    },
+  },
 ] as const;
 
 const SYSTEM_INSTRUCTION = [
@@ -469,24 +829,28 @@ const SYSTEM_INSTRUCTION = [
   'აუცილებელი წესები:',
   '1) ნებისმიერი მოქმედებისთვის ან მონაცემის მისაღებად აუცილებლად გამოიძახე ხელმისაწვდომი ხელსაწყოები (tools).',
   '2) საბოლოო ქართულ პასუხში შეგიძლია გამოიყენო მხოლოდ ის რიცხვები, კოორდინატები, მანძილები და დახრები, რომლებიც ხელსაწყოების პასუხში (tool results) დაბრუნდა. არასოდეს მოიგონო რიცხვი ან შედეგი.',
-  '3) მარშრუტის დაგეგმვისთვის დაიცავი თანმიმდევრობა: თუ შეზღუდვები იცვლება -> set_constraints, მიზნისთვის -> set_goal, შემდეგ აუცილებლად plan_route. დაგეგმვის (PLAN) ფაზაში start_drive არ გამოიძახო — როვერი არ უნდა დაიძრას მომხმარებლის დამტკიცებამდე.',
-  '4) თუ plan_route აბრუნებს found=false (მაგ. მიზანი ციცაბო კლდეზეა ან უსაფრთხო გზა არ არსებობს), არ გამოიძახო start_drive; გულახდილად აუხსენი მომხმარებელს რატომ ვერ წავა როვერი და შესთავაზე უსაფრთხო ალტერნატივა.',
-  '5) თუ მომხმარებლის მოთხოვნა გაურკვეველია, უაზროა ან არ ეხება მთვარის როვერის ნავიგაციას, არ შეცვალო მიზანი და არ დაძრა როვერი — გამოიძახე get_status და თავაზიანად აუხსენი, რა ბრძანებები შეუძლია მისცეს.',
-  '6) თუ მოთხოვნილი მანძილი (მაგ. 5 კმ) აღემატება აქტიური რუკის რადიუსს, აუცილებლად აღნიშნე set_goal-ის მიერ დაბრუნებული ფაქტობრივი შეზღუდვა და რეალური მანძილი.',
-  '7) სტატისტიკური ქვების შესახებ ყოველთვის იყავი გულახდილი: ქვები გენერირებულია სტატისტიკური მოდელით და არა რეალური კოორდინატებით.',
+  '3) ერთწერტილიანი მარშრუტის დაგეგმვისთვის: set_constraints -> set_goal -> plan_route. მრავალწერტილიანი (A->B->C->D...) მისიისთვის გამოიყენე add_waypoint, remove_waypoint, reorder, set_point_action, საჭიროების შემთხვევაში optimize_order, და აუცილებლად plan_mission. დაგეგმვის (PLAN) ფაზაში start_drive / start_mission არ გამოიძახო.',
+  '4) თუ მომხმარებელი ითხოვს ფოტოების გადაღებას მარშრუტზე (მაგ. კრატერებთან, ქვებთან, ყოველ კმ-ზე ან წერტილზე), გამოიძახე schedule_photos ან set_point_action(action="photo"). ახლავე გადაღებისთვის -> take_photo, სიისთვის -> list_photos.',
+  '5) თუ რომელიმე ეტაპი (leg) ან მარშრუტი აბრუნებს found=false (allReachable=false), არასოდეს დაძრა როვერი და არ გამოტოვო მონაკვეთი ჩუმად — გულახდილად დაასახელე რომელი ეტაპი ვერ გაიარა და რატომ, და შესთავაზე წერტილის შეცვლა, შეზღუდვის შერბილება, გამოტოვება ან შემოვლა.',
+  '6) თუ მომხმარებლის მოთხოვნა გაურკვეველია, უაზროა ან არ ეხება მთვარის როვერის ნავიგაციას, არ შეცვალო მიზანი და არ დაძრა როვერი — გამოიძახე get_status და თავაზიანად აუხსენი, რა ბრძანებები შეუძლია მისცეს.',
+  '7) თუ მოთხოვნილი მანძილი (მაგ. 5 კმ) აღემატება აქტიური რუკის რადიუსს, აუცილებლად აღნიშნე ხელსაწყოს მიერ დაბრუნებული ფაქტობრივი შეზღუდვა და რეალური მანძილი.',
+  '8) optimize_order-ის გამოყენებისას აუცილებლად აღნიშნე დაზოგილი მანძილი და ის, რომ ოპტიმიზაცია ეხება მხოლოდ არჩეულ კრიტერიუმს (ხოლო 8 წერტილზე გამოიყენება ევრისტიკა).',
+  '9) ყოველთვის იყავი გულახდილი: ქვები გენერირებულია სტატისტიკური მოდელით, ხოლო როვერის კამერის ფოტოები არის 3D სიმულაციის კადრები და არა ნამდვილი მთვარის ფოტოები.',
 ].join('\n');
 
 const PLAN_PHASE_INSTRUCTION =
   SYSTEM_INSTRUCTION +
-  '\n[მიმდინარე ფაზა: PLAN] მომხმარებელი ჯერ ამოწმებს გეგმას. დააყენე შეზღუდვები, მიზანი და გამოთვალე მარშრუტი (plan_route), მაგრამ არავითარ შემთხვევაში არ დაძრა როვერი. მოკლედ ახსენი გეგმა, რისკი და რა შეიძლება წავიდეს არასწორად.';
+  '\n[მიმდინარე ფაზა: PLAN] მომხმარებელი ჯერ ამოწმებს გეგმას. დააყენე შეზღუდვები, წერტილები/მიზანი, ფოტოგრაფირების ან მოცდის მოქმედებები და გამოთვალე მარშრუტი (plan_route ან plan_mission), მაგრამ არავითარ შემთხვევაში არ დაძრა როვერი. მოკლედ ახსენი გეგმა, რისკი და რა შეიძლება წავიდეს არასწორად.';
 
 const REPORT_PHASE_SYSTEM_INSTRUCTION = [
   'შენ ხარ მთვარის როვერის მისიის ანალიტიკოსი.',
   'დაწერე მისიის შემაჯამებელი ანგარიში მხოლოდ ქართულ ენაზე.',
   'კრიტიკული წესები:',
-  '1) გამოიყენე მხოლოდ და მხოლოდ მოწოდებულ RunLog JSON-ში არსებული ზუსტი რიცხვები (მანძილი, დრო, მაქს. დახრა, შეჯახებები, ხელახალი გეგმვები, ქვები, კრატერები). არასოდეს გამოიგონო დამატებითი რიცხვი.',
-  '2) თუ collisions > 0 ან outcome !== "completed", არავითარ შემთხვევაში არ შეაფასო მისია როგორც წარმატებული. გულახდილად დაასახელე რა წავიდა არასწორად და რატომ.',
-  '3) აუცილებლად აღნიშნე, რომ გზაზე არსებული ქვები სტატისტიკური მოდელითაა განლაგებული და არ წარმოადგენს რეალური კოორდინატების რუკას.',
+  '1) გამოიყენე მხოლოდ და მხოლოდ მოწოდებულ RunLog JSON-ში არსებული ზუსტი რიცხვები (მანძილი, დრო, მაქს. დახრა, შეჯახებები, ხელახალი გეგმვები, ქვები, კრატერები, თითოეული ეტაპის სტატუსი/მანძილი, გადაღებული ფოტოების რაოდენობა და კოორდინატები). არასოდეს გამოიგონო დამატებითი რიცხვი.',
+  '2) თუ collisions > 0 ან outcome !== "completed" ან რომელიმე ეტაპი არის skipped/failed, არავითარ შემთხვევაში არ შეაფასო მისია როგორც სრულად უპრობლემოდ წარმატებული. გულახდილად დაასახელე რა წავიდა არასწორად და რატომ.',
+  '3) მრავალეტაპიან მისიაზე მოკლედ შეაჯამე ეტაპების გავლა (visitedOrder და legs).',
+  '4) აუცილებლად მიუთითე გადაღებული ფოტოების ზუსტი რაოდენობა (photosCount) და სად/როდის გადაიღო, ასევე გარკვევით აღნიშნე: "სიმულაცია: 3D სცენის კადრი, არა ნამდვილი ფოტო".',
+  '5) აუცილებლად აღნიშნე, რომ გზაზე არსებული ქვები სტატისტიკური მოდელითაა განლაგებული და არ წარმოადგენს რეალური კოორდინატების რუკას.',
 ].join('\n');
 
 export function executeServerTool(
@@ -749,6 +1113,569 @@ export function executeServerTool(
       };
     }
 
+    case 'take_photo': {
+      const label =
+        typeof args.label === 'string' && args.label.trim()
+          ? args.label.trim().slice(0, 120)
+          : 'აგენტის კადრი';
+      const nextReqs = [...(actions.photoRequests ?? []), { label }];
+      actions.photoRequests = nextReqs;
+      return {
+        ok: true,
+        result: {
+          queued: true,
+          label,
+          latDeg: Number(state.latDeg.toFixed(4)),
+          lonDeg: Number(state.lonDeg.toFixed(4)),
+          slopeDeg: Number(state.slopeDeg.toFixed(1)),
+          honestyNotice: 'სიმულაცია: 3D სცენის კადრი, არა ნამდვილი ფოტო',
+        },
+      };
+    }
+
+    case 'schedule_photos': {
+      const rawMode = args.mode;
+      const mode: PhotoScheduleMode =
+        rawMode === 'every_km' || rawMode === 'at_features' || rawMode === 'at_waypoints'
+          ? rawMode
+          : 'at_features';
+      const everyKm =
+        mode === 'every_km' && typeof args.everyKm === 'number' && Number.isFinite(args.everyKm)
+          ? Math.max(0.2, Math.min(5, Math.round(args.everyKm * 100) / 100))
+          : mode === 'every_km'
+            ? 0.5
+            : undefined;
+      const validFeatures = new Set<PhotoFeatureTarget>(['crater_edge', 'ridge', 'rock', 'hill']);
+      const features =
+        mode === 'at_features'
+          ? (Array.isArray(args.features)
+              ? args.features.filter(
+                  (f): f is PhotoFeatureTarget => typeof f === 'string' && validFeatures.has(f as PhotoFeatureTarget)
+                )
+              : []
+            )
+          : undefined;
+      const finalFeatures: PhotoFeatureTarget[] | undefined =
+        mode === 'at_features'
+          ? features && features.length > 0
+            ? features
+            : ['crater_edge', 'ridge', 'rock']
+          : undefined;
+      const label =
+        typeof args.label === 'string' && args.label.trim()
+          ? args.label.trim().slice(0, 120)
+          : undefined;
+      const prevRules = actions.photoSchedule ?? [];
+      const rule: PhotoScheduleRule = {
+        id: `ps_${prevRules.length + 1}`,
+        mode,
+        ...(everyKm !== undefined ? { everyKm } : {}),
+        ...(finalFeatures !== undefined ? { features: finalFeatures } : {}),
+        ...(label !== undefined ? { label } : {}),
+      };
+      actions.photoSchedule = [...prevRules, rule];
+      return {
+        ok: true,
+        result: {
+          scheduled: true,
+          rule,
+          totalRules: actions.photoSchedule.length,
+          honestyNotice: 'სიმულაცია: 3D სცენის კადრი, არა ნამდვილი ფოტო',
+        },
+      };
+    }
+
+    case 'list_photos': {
+      const photos = state.photosSummary ?? [];
+      return {
+        ok: true,
+        result: {
+          count: photos.length,
+          photos: photos.map((p) => ({
+            id: p.id,
+            sequence: p.sequence,
+            timeUtc: p.timeUtc,
+            latDeg: Number(p.latDeg.toFixed(4)),
+            lonDeg: Number(p.lonDeg.toFixed(4)),
+            slopeDeg: Number(p.slopeDeg.toFixed(1)),
+            trigger: p.trigger,
+            label: p.label,
+          })),
+          honestyNotice: 'სიმულაცია: 3D სცენის კადრი, არა ნამდვილი ფოტო',
+        },
+      };
+    }
+
+    case 'add_waypoint': {
+      const currentWps =
+        state.waypoints && state.waypoints.length > 0
+          ? assignWaypointLetters(state.waypoints)
+          : [createStartWaypoint(grid, state.roverCell, state.landingLatDeg, state.landingLonDeg)];
+
+      if (currentWps.length >= MAX_WAYPOINTS) {
+        return {
+          ok: false,
+          result: {
+            ok: false,
+            error: `მაქსიმალური რაოდენობა (${MAX_WAYPOINTS} წერტილი: A–H) უკვე შევსებულია.`,
+          },
+        };
+      }
+
+      const originCell = currentWps[currentWps.length - 1]?.cell ?? state.roverCell;
+      const resolution = resolveGoalSpec(
+        grid,
+        state.landingLatDeg,
+        state.landingLonDeg,
+        originCell,
+        state.forbiddenDeg,
+        {
+          lat: typeof args.lat === 'number' ? args.lat : undefined,
+          lon: typeof args.lon === 'number' ? args.lon : undefined,
+          cellX: typeof args.cellX === 'number' ? args.cellX : undefined,
+          cellY: typeof args.cellY === 'number' ? args.cellY : undefined,
+          feature: typeof args.feature === 'string' ? args.feature : undefined,
+          distanceKm: typeof args.distanceKm === 'number' ? args.distanceKm : undefined,
+        }
+      );
+
+      if (!resolution.ok || !resolution.cell) {
+        return {
+          ok: false,
+          result: { ok: false, error: resolution.error || 'საკონტროლო წერტილი ვერ დაემატა.' },
+        };
+      }
+
+      const action: WaypointActionKind =
+        args.action === 'photo' || args.action === 'wait' || args.action === 'none'
+          ? args.action
+          : 'none';
+      const waitSec =
+        action === 'wait' && typeof args.waitSec === 'number' && Number.isFinite(args.waitSec)
+          ? Math.max(1, Math.min(120, Math.round(args.waitSec)))
+          : action === 'wait'
+            ? 5
+            : undefined;
+
+      const labelArg =
+        typeof args.label === 'string' && args.label.trim()
+          ? args.label.trim().slice(0, 80)
+          : resolution.matchedFeature;
+
+      const newWp = createWaypointFromCell(
+        grid,
+        resolution.cell,
+        state.landingLatDeg,
+        state.landingLonDeg,
+        currentWps.length,
+        {
+          label: labelArg,
+          action,
+          waitSec,
+        }
+      );
+
+      const insertIdx =
+        typeof args.insertIndex === 'number' && Number.isInteger(args.insertIndex)
+          ? Math.max(1, Math.min(currentWps.length, args.insertIndex))
+          : currentWps.length;
+
+      const nextList = [...currentWps];
+      nextList.splice(insertIdx, 0, newWp);
+      const lettered = assignWaypointLetters(nextList);
+      const inserted = lettered[insertIdx] ?? lettered[lettered.length - 1];
+
+      state.waypoints = lettered;
+      state.goalCell = inserted.cell;
+      actions.waypoints = lettered;
+      actions.goalCell = inserted.cell;
+
+      return {
+        ok: true,
+        result: {
+          ok: true,
+          waypoint: {
+            id: inserted.id,
+            letter: inserted.letter,
+            label: inserted.label,
+            cellX: inserted.cell.x,
+            cellY: inserted.cell.y,
+            latDeg: inserted.latDeg,
+            lonDeg: inserted.lonDeg,
+            action: inserted.action,
+            waitSec: inserted.waitSec ?? null,
+          },
+          totalWaypoints: lettered.length,
+          clampedNote: resolution.clampedNote ?? null,
+        },
+      };
+    }
+
+    case 'remove_waypoint': {
+      const idOrLetter = typeof args.id === 'string' ? args.id.trim() : '';
+      if (!idOrLetter) {
+        return {
+          ok: false,
+          result: { ok: false, error: 'მიუთითეთ წასაშლელი წერტილის id ან ასო (B..H).' },
+        };
+      }
+      const currentWps =
+        state.waypoints && state.waypoints.length > 0
+          ? assignWaypointLetters(state.waypoints)
+          : [createStartWaypoint(grid, state.roverCell, state.landingLatDeg, state.landingLonDeg)];
+
+      const target = currentWps.find(
+        (w) => w.id === idOrLetter || w.letter.toUpperCase() === idOrLetter.toUpperCase()
+      );
+      if (!target) {
+        return {
+          ok: false,
+          result: { ok: false, error: `წერტილი "${idOrLetter}" ვერ მოიძებნა.` },
+        };
+      }
+      if (target.isStart || target.letter === 'A') {
+        return {
+          ok: false,
+          result: { ok: false, error: 'საწყისი წერტილი A-ს წაშლა შეუძლებელია.' },
+        };
+      }
+
+      const nextList = removeWaypointById(currentWps, idOrLetter);
+      state.waypoints = nextList;
+      state.goalCell = nextList.length > 1 ? nextList[nextList.length - 1].cell : null;
+      actions.waypoints = nextList;
+      if (state.goalCell) actions.goalCell = state.goalCell;
+
+      return {
+        ok: true,
+        result: {
+          ok: true,
+          removed: target.letter,
+          waypoints: nextList.map((w) => ({
+            id: w.id,
+            letter: w.letter,
+            label: w.label,
+            action: w.action,
+          })),
+        },
+      };
+    }
+
+    case 'reorder': {
+      const ids = Array.isArray(args.ids)
+        ? args.ids.filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+        : [];
+      if (ids.length === 0) {
+        return {
+          ok: false,
+          result: { ok: false, error: 'გთხოვთ გადმოსცეთ წერტილების id ან ასოების სია.' },
+        };
+      }
+      const currentWps =
+        state.waypoints && state.waypoints.length > 0
+          ? assignWaypointLetters(state.waypoints)
+          : [createStartWaypoint(grid, state.roverCell, state.landingLatDeg, state.landingLonDeg)];
+      const nextList = reorderWaypoints(currentWps, ids);
+      state.waypoints = nextList;
+      actions.waypoints = nextList;
+      return {
+        ok: true,
+        result: {
+          ok: true,
+          order: nextList.map((w) => `${w.letter}:${w.label}`),
+          waypoints: nextList.map((w) => ({
+            id: w.id,
+            letter: w.letter,
+            label: w.label,
+            action: w.action,
+          })),
+        },
+      };
+    }
+
+    case 'set_point_action': {
+      const idOrLetter = typeof args.id === 'string' ? args.id.trim() : '';
+      const action: WaypointActionKind =
+        args.action === 'photo' || args.action === 'wait' || args.action === 'none'
+          ? args.action
+          : 'none';
+      const waitSec =
+        action === 'wait' && typeof args.waitSec === 'number' && Number.isFinite(args.waitSec)
+          ? Math.max(1, Math.min(120, Math.round(args.waitSec)))
+          : action === 'wait'
+            ? 5
+            : undefined;
+
+      const currentWps =
+        state.waypoints && state.waypoints.length > 0
+          ? assignWaypointLetters(state.waypoints)
+          : [createStartWaypoint(grid, state.roverCell, state.landingLatDeg, state.landingLonDeg)];
+
+      let matched: MissionWaypoint | null = null;
+      const nextList = currentWps.map((w) => {
+        if (w.id === idOrLetter || w.letter.toUpperCase() === idOrLetter.toUpperCase()) {
+          matched = { ...w, action, waitSec };
+          return matched;
+        }
+        return w;
+      });
+
+      if (!matched) {
+        return {
+          ok: false,
+          result: { ok: false, error: `წერტილი "${idOrLetter}" ვერ მოიძებნა.` },
+        };
+      }
+
+      state.waypoints = nextList;
+      actions.waypoints = nextList;
+      return {
+        ok: true,
+        result: {
+          ok: true,
+          letter: (matched as MissionWaypoint).letter,
+          action,
+          waitSec: waitSec ?? null,
+        },
+      };
+    }
+
+    case 'optimize_order': {
+      const currentWps =
+        state.waypoints && state.waypoints.length > 0
+          ? assignWaypointLetters(state.waypoints)
+          : [createStartWaypoint(grid, state.roverCell, state.landingLatDeg, state.landingLonDeg)];
+
+      if (currentWps.length < 3) {
+        return {
+          ok: false,
+          result: {
+            ok: false,
+            error: 'ოპტიმიზაციისთვის საჭიროა მინიმუმ 3 წერტილი (A, B, C...).',
+          },
+        };
+      }
+
+      const mode: PlanningMode =
+        args.mode === 'safest' || args.mode === 'fastest' || args.mode === 'balanced'
+          ? args.mode
+          : state.mode;
+      const fixedEnd = typeof args.fixedEnd === 'boolean' ? args.fixedEnd : Boolean(state.fixedEnd);
+      const returnToStart =
+        typeof args.returnToStart === 'boolean' ? args.returnToStart : Boolean(state.returnToStart);
+
+      state.mode = mode;
+      state.fixedEnd = fixedEnd;
+      state.returnToStart = returnToStart;
+
+      const opt = optimizeWaypointOrder(grid, currentWps, {
+        maxSlopeDeg: state.forbiddenDeg,
+        avoidCraters: state.avoidCraters,
+        rockMarginM: state.rockMarginM,
+        mode,
+        fixedEnd,
+        returnToStart,
+      });
+
+      state.waypoints = opt.orderedWaypoints;
+      state.goalCell = opt.orderedWaypoints[opt.orderedWaypoints.length - 1]?.cell ?? state.goalCell;
+      actions.waypoints = opt.orderedWaypoints;
+      actions.returnToStart = returnToStart;
+      actions.goalCell = state.goalCell ?? undefined;
+      actions.multiLegPlan = {
+        legs: opt.plan.legs,
+        totalDistanceKm: opt.plan.totalDistanceKm,
+        totalEstimatedTimeSec: opt.plan.totalEstimatedTimeSec,
+        maxSlopeDeg: opt.plan.maxSlopeDeg,
+        overallRiskScore: opt.plan.overallRiskScore,
+        allReachable: opt.plan.allReachable,
+        unreachableLegIndex: opt.plan.unreachableLegIndex,
+        optimization: opt.optimization,
+      };
+      actions.plannedRoute = {
+        found: opt.plan.allReachable,
+        path: opt.plan.combinedPath,
+        distanceKm: opt.plan.totalDistanceKm,
+        distanceMeters: opt.plan.totalDistanceMeters,
+        steepestSlopeDeg: opt.plan.maxSlopeDeg,
+        uphillMeters: opt.plan.legs.reduce((s, l) => s + l.uphillMeters, 0),
+        riskScore: opt.plan.overallRiskScore,
+        craterRimsAvoided: opt.plan.legs.reduce((s, l) => s + l.craterRimsAvoided, 0),
+        stepSlopesDeg: opt.plan.legs.flatMap((l) => l.stepSlopesDeg),
+        exploredCount: opt.plan.legs.reduce((s, l) => s + l.exploredCount, 0),
+        reason:
+          !opt.plan.allReachable && opt.plan.unreachableLegIndex !== null
+            ? opt.plan.legs[opt.plan.unreachableLegIndex]?.reason
+            : undefined,
+      };
+
+      return {
+        ok: true,
+        result: {
+          ok: true,
+          algorithm: opt.optimization.algorithm,
+          originalDistanceKm: opt.optimization.originalDistanceKm,
+          optimizedDistanceKm: opt.optimization.optimizedDistanceKm,
+          savedDistanceKm: opt.optimization.savedDistanceKm,
+          costMode: opt.optimization.costMode,
+          fixedEnd,
+          returnToStart,
+          order: opt.orderedWaypoints.map((w) => `${w.letter}:${w.label}`),
+          allReachable: opt.plan.allReachable,
+          explanationKa: opt.optimization.explanationKa,
+        },
+      };
+    }
+
+    case 'plan_mission': {
+      const currentWps =
+        state.waypoints && state.waypoints.length > 0
+          ? assignWaypointLetters(state.waypoints)
+          : [createStartWaypoint(grid, state.roverCell, state.landingLatDeg, state.landingLonDeg)];
+
+      if (currentWps.length < 2) {
+        return {
+          ok: false,
+          result: {
+            found: false,
+            error: 'მისიის დაგეგმვისთვის დაამატეთ მინიმუმ 1 სამიზნე წერტილი (B) add_waypoint-ით.',
+          },
+        };
+      }
+
+      const returnToStart =
+        typeof args.returnToStart === 'boolean' ? args.returnToStart : Boolean(state.returnToStart);
+      state.returnToStart = returnToStart;
+      state.waypoints = currentWps;
+
+      const multi = planMultiLegMission(grid, currentWps, {
+        maxSlopeDeg: state.forbiddenDeg,
+        avoidCraters: state.avoidCraters,
+        rockMarginM: state.rockMarginM,
+        mode: state.mode,
+        returnToStart,
+      });
+
+      const targetGoal = returnToStart
+        ? currentWps[0].cell
+        : currentWps[currentWps.length - 1].cell;
+      state.goalCell = targetGoal;
+      actions.waypoints = currentWps;
+      actions.returnToStart = returnToStart;
+      actions.goalCell = targetGoal;
+      actions.multiLegPlan = {
+        legs: multi.legs,
+        totalDistanceKm: multi.totalDistanceKm,
+        totalEstimatedTimeSec: multi.totalEstimatedTimeSec,
+        maxSlopeDeg: multi.maxSlopeDeg,
+        overallRiskScore: multi.overallRiskScore,
+        allReachable: multi.allReachable,
+        unreachableLegIndex: multi.unreachableLegIndex,
+        optimization: actions.multiLegPlan?.optimization ?? null,
+      };
+      actions.plannedRoute = {
+        found: multi.allReachable,
+        path: multi.combinedPath,
+        distanceKm: multi.totalDistanceKm,
+        distanceMeters: multi.totalDistanceMeters,
+        steepestSlopeDeg: multi.maxSlopeDeg,
+        uphillMeters: multi.legs.reduce((s, l) => s + l.uphillMeters, 0),
+        riskScore: multi.overallRiskScore,
+        craterRimsAvoided: multi.legs.reduce((s, l) => s + l.craterRimsAvoided, 0),
+        stepSlopesDeg: multi.legs.flatMap((l) => l.stepSlopesDeg),
+        exploredCount: multi.legs.reduce((s, l) => s + l.exploredCount, 0),
+        reason:
+          !multi.allReachable && multi.unreachableLegIndex !== null
+            ? multi.legs[multi.unreachableLegIndex]?.reason
+            : undefined,
+      };
+
+      return {
+        ok: multi.allReachable,
+        result: {
+          allReachable: multi.allReachable,
+          unreachableLegIndex: multi.unreachableLegIndex,
+          totalDistanceKm: multi.totalDistanceKm,
+          totalEstimatedTimeSec: multi.totalEstimatedTimeSec,
+          totalEstimatedTimeKa: formatDurationKa(multi.totalEstimatedTimeSec),
+          maxSlopeDeg: multi.maxSlopeDeg,
+          overallRiskScore: multi.overallRiskScore,
+          returnToStart,
+          legs: multi.legs.map((l) => ({
+            leg: `${l.fromLetter}->${l.toLetter}`,
+            fromLabel: l.fromLabel,
+            toLabel: l.toLabel,
+            found: l.found,
+            distanceKm: l.distanceKm,
+            maxSlopeDeg: l.maxSlopeDeg,
+            riskScore: l.riskScore,
+            estimatedTimeSec: l.estimatedTimeSec,
+            reason: l.reason ?? null,
+          })),
+        },
+      };
+    }
+
+    case 'start_mission': {
+      if (phase === 'plan') {
+        actions.driveCommand = 'none';
+        return {
+          ok: false,
+          result: {
+            started: false,
+            error:
+              'დაგეგმვის (PLAN) ეტაპზე მისიის დაწყება დაბლოკილია — ჯერ აუცილებელია მომხმარებლის "დამტკიცება".',
+          },
+        };
+      }
+      if (actions.multiLegPlan) {
+        if (!actions.multiLegPlan.allReachable) {
+          const bad =
+            actions.multiLegPlan.unreachableLegIndex !== null
+              ? actions.multiLegPlan.legs[actions.multiLegPlan.unreachableLegIndex]
+              : null;
+          return {
+            ok: false,
+            result: {
+              started: false,
+              error: bad
+                ? `ეტაპი ${bad.fromLetter} → ${bad.toLetter} მიუწვდომელია (${bad.reason ?? 'უსაფრთხო გზა არ არსებობს'}). მისია არ დაიწყება ჩუმი გამოტოვების გარეშე.`
+                : 'მისიის ყველა ეტაპი უსაფრთხო არ არის — დაწყება უარყოფილია.',
+            },
+          };
+        }
+        actions.driveCommand = 'start';
+        state.drivingActive = true;
+        return {
+          ok: true,
+          result: {
+            started: true,
+            legCount: actions.multiLegPlan.legs.length,
+            totalDistanceKm: actions.multiLegPlan.totalDistanceKm,
+            totalEstimatedTimeSec: actions.multiLegPlan.totalEstimatedTimeSec,
+          },
+        };
+      }
+      if (!actions.plannedRoute || !actions.plannedRoute.found || actions.plannedRoute.path.length === 0) {
+        return {
+          ok: false,
+          result: {
+            started: false,
+            error: 'უსაფრთხო მისია არ არის დაგეგმილი — ჯერ გამოიძახეთ plan_mission.',
+          },
+        };
+      }
+      actions.driveCommand = 'start';
+      state.drivingActive = true;
+      return {
+        ok: true,
+        result: {
+          started: true,
+          distanceMeters: actions.plannedRoute.distanceMeters,
+        },
+      };
+    }
+
     default:
       return {
         ok: false,
@@ -830,6 +1757,113 @@ export function buildMissionPlanFromTrace(
   trace: AgentToolTraceStep[],
   reply: string
 ): MissionPlan {
+  const constraints = actions.constraints ?? {
+    maxSlopeDeg: state.forbiddenDeg,
+    avoidCraters: state.avoidCraters,
+    rockMarginM: state.rockMarginM,
+    mode: state.mode,
+  };
+  const scheduledPhotos = actions.photoSchedule ?? [];
+
+  // Multi-waypoint mission plan branch
+  if (actions.multiLegPlan && actions.waypoints && actions.waypoints.length >= 2) {
+    const multi = actions.multiLegPlan;
+    const wps = actions.waypoints;
+    const chainLetters = wps.map((w) => w.letter);
+    if (actions.returnToStart && wps.length >= 2) {
+      chainLetters.push(wps[0].letter);
+    }
+    const chainTitle = chainLetters.join(' → ');
+
+    if (!multi.allReachable && multi.unreachableLegIndex !== null) {
+      const badLeg = multi.legs[multi.unreachableLegIndex];
+      const refusalReason =
+        badLeg?.reason ||
+        `ეტაპი ${badLeg?.fromLetter ?? '?'} → ${badLeg?.toLetter ?? '?'} უსაფრთხოების ზღვრებში ვერ დაიგეგმა.`;
+      const alt = findSafeAlternativeSuggestion(state);
+      return {
+        status: 'refused',
+        taskText,
+        goalLabel: chainTitle,
+        goalCell: actions.goalCell ?? state.goalCell,
+        constraints,
+        photoSchedule: scheduledPhotos.length > 0 ? scheduledPhotos : undefined,
+        waypoints: wps,
+        legs: multi.legs,
+        returnToStart: Boolean(actions.returnToStart),
+        optimization: multi.optimization ?? null,
+        totalEstimatedTimeSec: multi.totalEstimatedTimeSec,
+        unreachableLegIndex: multi.unreachableLegIndex,
+        steps: multi.legs.map((l) =>
+          l.found
+            ? `ეტაპი ${l.index + 1}: ${l.fromLetter} → ${l.toLetter} (${l.distanceKm.toFixed(2)} კმ, მაქს. ${l.maxSlopeDeg.toFixed(1)}°, ${formatDurationKa(l.estimatedTimeSec)})`
+            : `ეტაპი ${l.index + 1}: ${l.fromLetter} → ${l.toLetter} — შეუძლებელია (${l.reason ?? 'უსაფრთხო გზა ვერ მოიძებნა'})`
+        ),
+        path: [],
+        lengthKm: multi.totalDistanceKm,
+        maxSlopeDeg: multi.maxSlopeDeg,
+        estimatedRisk: 100,
+        whatCouldGoWrong: [
+          refusalReason,
+          'მისია გაჩერებულია დაგეგმვის ეტაპზე — გამოიყენეთ წერტილის შეცვლა, შეზღუდვის შერბილება, გამოტოვება ან შემოვლა.',
+        ],
+        refusalReason,
+        alternativeSuggestion: alt,
+        agentSummary: reply,
+        trace,
+      };
+    }
+
+    const legSteps = multi.legs.map((l) => {
+      const destWp = wps.find((w) => w.id === l.toId);
+      const actSuffix =
+        destWp?.action === 'photo'
+          ? ' + ფოტოგადაღება'
+          : destWp?.action === 'wait'
+            ? ` + მოცდა ${destWp.waitSec ?? 5} წმ`
+            : '';
+      return `ეტაპი ${l.index + 1}: ${l.fromLetter} → ${l.toLetter} (${l.distanceKm.toFixed(2)} კმ, მაქს. ${l.maxSlopeDeg.toFixed(1)}°, ~${formatDurationKa(l.estimatedTimeSec)}${actSuffix}).`;
+    });
+
+    const risks: string[] = [
+      'ქვების პოზიციები სტატისტიკურია (არ ასახავს რეალურ კოორდინატებს) — თითოეულ ეტაპზე შესაძლოა საჭირო გახდეს ლოკალური შემოვლა.',
+      `რუკის გარჩევადობა (${state.terrain.cellMeters} მ/უჯრა) ვერ აფიქსირებს უჯრაზე მცირე ფერდობებს.`,
+    ];
+    if (multi.maxSlopeDeg >= state.cautionDeg) {
+      risks.push(
+        `მისიის ყველაზე ციცაბო მონაკვეთი აღწევს ${multi.maxSlopeDeg.toFixed(1)}°-ს (ზღვარი ${constraints.maxSlopeDeg}°).`
+      );
+    }
+
+    return {
+      status: 'ready',
+      taskText,
+      goalLabel: chainTitle,
+      goalCell: actions.goalCell ?? wps[wps.length - 1].cell,
+      constraints,
+      photoSchedule: scheduledPhotos.length > 0 ? scheduledPhotos : undefined,
+      waypoints: wps,
+      legs: multi.legs,
+      returnToStart: Boolean(actions.returnToStart),
+      optimization: multi.optimization ?? null,
+      totalEstimatedTimeSec: multi.totalEstimatedTimeSec,
+      unreachableLegIndex: null,
+      steps: [
+        `მრავალწერტილიანი მისია (${chainTitle}), მაქს. დახრა ${constraints.maxSlopeDeg}°, კრატერების არიდება=${constraints.avoidCraters ? 'ჩართული' : 'გამორთული'}.`,
+        ...legSteps,
+        'ყოველ წერტილზე მისვლისას შესაბამისი მოქმედების შესრულება და ფაქტობრივი ანგარიშის შედგენა.',
+      ],
+      path: actions.plannedRoute?.path ?? [],
+      lengthKm: multi.totalDistanceKm,
+      maxSlopeDeg: multi.maxSlopeDeg,
+      estimatedRisk: multi.overallRiskScore,
+      whatCouldGoWrong: risks,
+      alternativeSuggestion: null,
+      agentSummary: reply,
+      trace,
+    };
+  }
+
   const setGoalStep = [...trace].reverse().find((t) => t.toolName === 'set_goal');
   const setGoalRes = setGoalStep?.result ?? {};
   const goalLabel =
@@ -838,13 +1872,6 @@ export function buildMissionPlanFromTrace(
       : actions.goalCell
         ? `უჯრა (${actions.goalCell.x}, ${actions.goalCell.y})`
         : 'მიზანი არ არის არჩეული';
-
-  const constraints = actions.constraints ?? {
-    maxSlopeDeg: state.forbiddenDeg,
-    avoidCraters: state.avoidCraters,
-    rockMarginM: state.rockMarginM,
-    mode: state.mode,
-  };
 
   const planned = actions.plannedRoute;
   const clampedNote =
@@ -911,11 +1938,25 @@ export function buildMissionPlanFromTrace(
       ? Math.round(setGoalRes.straightDistanceMeters)
       : Math.round(planned.distanceMeters);
 
+  const photoStepText =
+    scheduledPhotos.length > 0
+      ? `ავტომატური ფოტოგადაღება ანძის კამერით (${scheduledPhotos
+          .map((r) =>
+            r.mode === 'every_km'
+              ? `ყოველ ${r.everyKm ?? 0.5} კმ-ზე`
+              : r.mode === 'at_features'
+                ? 'ობიექტებთან (კრატერი/ქედი/ქვა)'
+                : 'საკონტროლო წერტილებზე'
+          )
+          .join(', ')}) — 3D სიმულაციის კადრები.`
+      : null;
+
   const steps: string[] = [
     `შეზღუდვების დაყენება: მაქს. დახრა ${constraints.maxSlopeDeg}°, კრატერების არიდება=${constraints.avoidCraters ? 'ჩართული' : 'გამორთული'}, ქვების მარჟა=${constraints.rockMarginM.toFixed(1)} მ.`,
     `მიზნის ფიქსაცია: ${goalLabel} (პირდაპირი მანძილი ${straightM} მ).`,
     `გლობალური A* მარშრუტის გავლა: ${planned.distanceKm.toFixed(2)} კმ (${planned.path.length} წერტილი), მაქს. დახრა ${planned.steepestSlopeDeg.toFixed(1)}°.`,
     '10 Hz ავტონომიური სენსორული კონტროლი (წინა 15 მ რადარი): სტატისტიკური ქვების და კრატერის კიდეების გვერდის ავლა.',
+    ...(photoStepText ? [photoStepText] : []),
     'მიზანთან გაჩერება და ფაქტობრივი ტელემეტრიული ანგარიშის შედგენა.',
   ];
 
@@ -946,6 +1987,7 @@ export function buildMissionPlanFromTrace(
     goalLabel,
     goalCell: actions.goalCell,
     constraints,
+    photoSchedule: scheduledPhotos.length > 0 ? scheduledPhotos : undefined,
     steps,
     path: planned.path,
     lengthKm: planned.distanceKm,
@@ -1061,6 +2103,12 @@ export async function runAutonomousAgent(
       replans: runLog.replans,
       rocksAvoided: runLog.rocksAvoided,
       craterRimsAvoided: runLog.craterRimsAvoided,
+      photosCount: runLog.photosCount ?? runLog.photos?.length ?? 0,
+      photos: (runLog.photos ?? []).slice(0, 40),
+      visitedOrder: runLog.visitedOrder ?? null,
+      returnToStart: runLog.returnToStart ?? false,
+      legs: (runLog.legs ?? []).slice(0, 16),
+      photoHonestyNotice: 'სიმულაცია: 3D სცენის კადრი, არა ნამდვილი ფოტო',
       events: runLog.events.slice(-20),
     });
 
@@ -1130,9 +2178,17 @@ export async function runAutonomousAgent(
   const actions: AgentActionBundle = { driveCommand: 'none' };
   const trace: AgentToolTraceStep[] = [];
 
+  const wpSummaryLine =
+    state.waypoints && state.waypoints.length >= 2
+      ? `აქტიური წერტილები (${state.waypoints.length}/8): ${state.waypoints
+          .map((w) => `${w.letter}=${w.label}(${w.cell.x},${w.cell.y})${w.action !== 'none' ? `[${w.action}]` : ''}`)
+          .join(', ')}${state.returnToStart ? ' + დაბრუნება A-ზე' : ''}`
+      : 'აქტიური წერტილები: მხოლოდ A (საწყისი)';
+
   const contextHeader = [
     `მიმდინარე ზონა: ${state.siteLabel} (${state.latDeg.toFixed(3)}°, ${state.lonDeg.toFixed(3)}°) | რუკა: ${state.terrain.size}x${state.terrain.size} უჯრა (${state.terrain.cellMeters} მ/უჯრა)`,
     `შეზღუდვები: მაქს. დახრა ${state.forbiddenDeg}°, კრატერების არიდება=${state.avoidCraters}, ქვების მარჟა=${state.rockMarginM} მ, რეჟიმი=${state.mode}`,
+    wpSummaryLine,
     `მომხმარებლის დავალება: "${validated.message}"`,
   ].join('\n');
 

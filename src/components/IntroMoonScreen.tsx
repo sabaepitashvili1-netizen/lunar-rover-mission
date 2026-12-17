@@ -59,6 +59,12 @@ import {
   type SkyOverlayPoolHandle,
 } from './SkyControlPanel.tsx';
 
+export interface QueuedGlobeWaypoint {
+  latDeg: number;
+  lonDeg: number;
+  label: string;
+}
+
 interface IntroMoonScreenProps {
   terrain: TerrainData | null;
   settings: AppSettings;
@@ -69,9 +75,16 @@ interface IntroMoonScreenProps {
   onSelectSite: (site: LandingSite) => void;
   playIntroOnMount?: boolean;
   onIntroFinished?: () => void;
-  onLandAtSite: (site: LandingSite) => void;
-  onStartTaskPlan?: (taskText: string, site: LandingSite) => void;
-  onStartManualDrive?: (site: LandingSite) => void;
+  onLandAtSite: (site: LandingSite, waypoints?: QueuedGlobeWaypoint[]) => void;
+  onStartTaskPlan?: (
+    taskText: string,
+    site: LandingSite,
+    waypoints?: QueuedGlobeWaypoint[]
+  ) => void;
+  onStartManualDrive?: (
+    site: LandingSite,
+    waypoints?: QueuedGlobeWaypoint[]
+  ) => void;
   onOpenSources: () => void;
 }
 
@@ -318,6 +331,13 @@ export function IntroMoonScreen({
   const [taskHint, setTaskHint] = useState<string | null>(null);
   const [trimNotice, setTrimNotice] = useState<string | null>(null);
   const [globeToolsOpen, setGlobeToolsOpen] = useState(false);
+  const [globeWaypointMode, setGlobeWaypointMode] = useState(false);
+  const [queuedWaypoints, setQueuedWaypoints] = useState<QueuedGlobeWaypoint[]>([]);
+  const globeWaypointModeRef = useRef(false);
+  globeWaypointModeRef.current = globeWaypointMode;
+  const queuedWaypointsRef = useRef<QueuedGlobeWaypoint[]>([]);
+  queuedWaypointsRef.current = queuedWaypoints;
+  const syncQueuedMarkersRef = useRef<((wps: QueuedGlobeWaypoint[]) => void) | null>(null);
   const [agentHealth, setAgentHealth] = useState<{
     checked: boolean;
     ready: boolean;
@@ -543,6 +563,8 @@ export function IntroMoonScreen({
     let ringMat: THREE.MeshBasicMaterial | null = null;
     let pulseGeo: THREE.RingGeometry | null = null;
     let pulseMat: THREE.MeshBasicMaterial | null = null;
+    let queuedPinGeo: THREE.SphereGeometry | null = null;
+    let queuedPinMat: THREE.MeshBasicMaterial | null = null;
     let trailGeo: THREE.BufferGeometry | null = null;
     let trailMat: THREE.LineBasicMaterial | null = null;
     let glowTexture: THREE.CanvasTexture | null = null;
@@ -818,6 +840,26 @@ export function IntroMoonScreen({
       };
       syncLandingMarker(selectedSiteRef.current);
 
+      const queuedWpGroup = new THREE.Group();
+      queuedPinGeo = new THREE.SphereGeometry(0.014, 14, 14);
+      queuedPinMat = new THREE.MeshBasicMaterial({ color: 0x5fd0c5 });
+      moonGroup.add(queuedWpGroup);
+
+      syncQueuedMarkersRef.current = (wps: QueuedGlobeWaypoint[]) => {
+        if (!queuedPinGeo || !queuedPinMat) return;
+        while (queuedWpGroup.children.length > 0) {
+          queuedWpGroup.remove(queuedWpGroup.children[0]);
+        }
+        for (const wp of wps) {
+          unitDirFromLatLon(wp.latDeg, wp.lonDeg, _siteDir);
+          const { radius } = radiusAtLatLon(wp.latDeg, wp.lonDeg);
+          const pin = new THREE.Mesh(queuedPinGeo, queuedPinMat);
+          pin.position.copy(_siteDir).multiplyScalar(Math.max(spR * 0.99, radius + 0.008));
+          queuedWpGroup.add(pin);
+        }
+      };
+      syncQueuedMarkersRef.current(queuedWaypointsRef.current);
+
       // Camera-facing Rover Sprite (/assets/rover.png or fallback marker) + Soft Glow Ring + Surface Trail
       glowTexture = createSoftGlowRingTexture();
       roverSpriteTexture = await loadRoverSpriteTexture();
@@ -1078,14 +1120,31 @@ export function IntroMoonScreen({
             const latDeg =
               (Math.asin(Math.max(-1, Math.min(1, localPt.y))) * 180) / Math.PI;
             const lonDeg = (Math.atan2(localPt.x, localPt.z) * 180) / Math.PI;
-            const picked: LandingSite = {
-              latDeg,
-              lonDeg,
-              label: 'მორგებული წერტილი',
-            };
-            selectedSiteRef.current = picked;
-            syncLandingMarker(picked);
-            onSelectSiteRef.current(picked);
+            if (globeWaypointModeRef.current) {
+              setQueuedWaypoints((prev) => {
+                if (prev.length >= 7) return prev;
+                const letter = ['B', 'C', 'D', 'E', 'F', 'G', 'H'][prev.length] ?? String(prev.length + 2);
+                const next = [
+                  ...prev,
+                  {
+                    latDeg: Math.round(latDeg * 10000) / 10000,
+                    lonDeg: Math.round(lonDeg * 10000) / 10000,
+                    label: `წერტილი ${letter}`,
+                  },
+                ];
+                syncQueuedMarkersRef.current?.(next);
+                return next;
+              });
+            } else {
+              const picked: LandingSite = {
+                latDeg,
+                lonDeg,
+                label: 'მორგებული წერტილი',
+              };
+              selectedSiteRef.current = picked;
+              syncLandingMarker(picked);
+              onSelectSiteRef.current(picked);
+            }
           }
         }
       };
@@ -1344,7 +1403,14 @@ export function IntroMoonScreen({
             isFlying = false;
             setLandingState('fading');
             timeoutId = window.setTimeout(() => {
-              if (!disposed) onLandAtSiteRef.current(selectedSiteRef.current);
+              if (!disposed) {
+                onLandAtSiteRef.current(
+                  selectedSiteRef.current,
+                  queuedWaypointsRef.current.length > 0
+                    ? queuedWaypointsRef.current
+                    : undefined
+                );
+              }
             }, reducedMotion ? 10 : 340);
           }
         } else {
@@ -1580,6 +1646,8 @@ export function IntroMoonScreen({
       coreMat?.dispose();
       ringGeo?.dispose();
       ringMat?.dispose();
+      queuedPinGeo?.dispose();
+      queuedPinMat?.dispose();
       pulseGeo?.dispose();
       pulseMat?.dispose();
       trailGeo?.dispose();
@@ -1590,6 +1658,7 @@ export function IntroMoonScreen({
       roverSpriteTexture?.dispose();
       fallbackRoverTexture?.dispose();
       renderer?.dispose();
+      syncQueuedMarkersRef.current = null;
     };
   }, [reloadNonce]);
 
@@ -1695,10 +1764,11 @@ export function IntroMoonScreen({
     const finalTask =
       cleaned.length > MAX_TASK_CHARS ? cleaned.slice(0, MAX_TASK_CHARS) : cleaned;
     if (introPhase !== 'done') skipIntro();
+    const extraWps = queuedWaypoints.length > 0 ? queuedWaypoints : undefined;
     if (onStartTaskPlan) {
-      onStartTaskPlan(finalTask, selectedSite);
+      onStartTaskPlan(finalTask, selectedSite, extraWps);
     } else {
-      onLandAtSiteRef.current(selectedSite);
+      onLandAtSiteRef.current(selectedSite, extraWps);
     }
   };
 
@@ -1997,8 +2067,9 @@ export function IntroMoonScreen({
                       type="button"
                       disabled={landingState !== 'idle'}
                       onClick={() => {
+                        const extraWps = queuedWaypoints.length > 0 ? queuedWaypoints : undefined;
                         if (onStartManualDrive) {
-                          onStartManualDrive(selectedSite);
+                          onStartManualDrive(selectedSite, extraWps);
                         } else {
                           triggerLandingRef.current?.();
                         }
@@ -2065,8 +2136,9 @@ export function IntroMoonScreen({
                   type="button"
                   disabled={landingState !== 'idle'}
                   onClick={() => {
+                    const extraWps = queuedWaypoints.length > 0 ? queuedWaypoints : undefined;
                     if (onStartManualDrive) {
-                      onStartManualDrive(selectedSite);
+                      onStartManualDrive(selectedSite, extraWps);
                     } else {
                       triggerLandingRef.current?.();
                     }
@@ -2080,7 +2152,7 @@ export function IntroMoonScreen({
                   onClick={() => setGlobeToolsOpen((v) => !v)}
                   className="text-[#8C8A86] hover:text-[#E8EEF5] border-b border-transparent hover:border-[#8C8A86] transition-colors cursor-pointer"
                 >
-                  {globeToolsOpen ? 'დამალვა' : 'დაშვების წერტილები · მზე'}
+                  {globeToolsOpen ? 'დამალვა' : 'დაშვების წერტილები · მარშრუტი'}
                 </button>
               </div>
             </div>
@@ -2188,36 +2260,75 @@ export function IntroMoonScreen({
             )}
 
             {!freeDriveActive && (
-              <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-[#8C8A86]/20">
-                {LANDING_PRESETS.map((preset) => {
-                  const isActive =
-                    Math.abs(preset.latDeg - selectedSite.latDeg) < 0.05 &&
-                    Math.abs(preset.lonDeg - selectedSite.lonDeg) < 0.05;
-                  return (
-                    <button
-                      key={preset.id}
-                      type="button"
-                      disabled={landingState !== 'idle'}
-                      onClick={() => {
-                        const site: LandingSite = {
-                          latDeg: preset.latDeg,
-                          lonDeg: preset.lonDeg,
-                          label: preset.label,
-                          presetId: preset.id,
-                        };
-                        onSelectSite(site);
-                        focusSiteRef.current?.(site);
-                      }}
-                      className={`px-2 py-1 text-[11px] border transition-colors cursor-pointer disabled:opacity-40 ${
-                        isActive
-                          ? 'border-[#F2A541] bg-[#F2A541]/15 text-[#F2A541] font-medium'
-                          : 'border-[#8C8A86]/35 text-[#8C8A86] hover:text-[#E8EEF5] hover:border-[#E8EEF5]/60'
-                      }`}
-                    >
-                      {preset.label}
-                    </button>
-                  );
-                })}
+              <div className="space-y-1.5 pt-1 border-t border-[#8C8A86]/20">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {LANDING_PRESETS.map((preset) => {
+                    const isActive =
+                      Math.abs(preset.latDeg - selectedSite.latDeg) < 0.05 &&
+                      Math.abs(preset.lonDeg - selectedSite.lonDeg) < 0.05;
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        disabled={landingState !== 'idle'}
+                        onClick={() => {
+                          const site: LandingSite = {
+                            latDeg: preset.latDeg,
+                            lonDeg: preset.lonDeg,
+                            label: preset.label,
+                            presetId: preset.id,
+                          };
+                          onSelectSite(site);
+                          focusSiteRef.current?.(site);
+                        }}
+                        className={`px-2 py-1 text-[11px] border transition-colors cursor-pointer disabled:opacity-40 ${
+                          isActive
+                            ? 'border-[#F2A541] bg-[#F2A541]/15 text-[#F2A541] font-medium'
+                            : 'border-[#8C8A86]/35 text-[#8C8A86] hover:text-[#E8EEF5] hover:border-[#E8EEF5]/60'
+                        }`}
+                      >
+                        {preset.label}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-[#8C8A86]/15 text-[11px]">
+                  <button
+                    type="button"
+                    disabled={landingState !== 'idle'}
+                    onClick={() => setGlobeWaypointMode((v) => !v)}
+                    className={`px-2 py-1 border transition-colors cursor-pointer ${
+                      globeWaypointMode
+                        ? 'border-[#5FD0C5] bg-[#5FD0C5]/15 text-[#5FD0C5]'
+                        : 'border-[#8C8A86]/35 text-[#E8EEF5] hover:border-[#5FD0C5]'
+                    }`}
+                  >
+                    {globeWaypointMode
+                      ? 'გლობუსზე წკაპი ამატებს B..H წერტილს'
+                      : '+ მარშრუტის წერტილების არჩევა გლობუსზე'}
+                  </button>
+
+                  {queuedWaypoints.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {queuedWaypoints.map((wp, idx) => (
+                        <button
+                          key={`${wp.latDeg}_${wp.lonDeg}_${idx}`}
+                          type="button"
+                          onClick={() => {
+                            const next = queuedWaypoints.filter((_, j) => j !== idx);
+                            setQueuedWaypoints(next);
+                            syncQueuedMarkersRef.current?.(next);
+                          }}
+                          className="px-1.5 py-0.5 border border-[#5FD0C5]/45 text-[10px] font-mono text-[#5FD0C5] hover:border-[#E5533D] hover:text-[#E5533D] cursor-pointer"
+                          title="წაშლა"
+                        >
+                          {['B', 'C', 'D', 'E', 'F', 'G', 'H'][idx]} ({wp.latDeg.toFixed(2)}°, {wp.lonDeg.toFixed(2)}°) ×
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
               </div>
             )}
 

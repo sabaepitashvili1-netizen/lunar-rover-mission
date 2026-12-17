@@ -11,6 +11,7 @@ export interface ProceduralRoverRig {
   wheelSteerGroups: THREE.Group[]; // [FL, ML, RL, FR, MR, RR]
   mastHead: THREE.Group;
   cockpitAnchor: THREE.Object3D;
+  mastCameraMount: THREE.Object3D;
   wheelOffsets: ReadonlyArray<{ x: number; z: number }>;
   dispose: () => void;
 }
@@ -251,6 +252,12 @@ export function buildProceduralLunarRover(): ProceduralRoverRig {
   cockpitAnchor.position.set(0, 0.16, -0.18);
   mastHead.add(cockpitAnchor);
 
+  // Mast stereo camera optical mount facing forward (-Z) with gentle -5 deg horizon pitch
+  const mastCameraMount = new THREE.Object3D();
+  mastCameraMount.position.set(0.05, 0.01, -0.16);
+  mastCameraMount.rotation.x = -0.085;
+  mastHead.add(mastCameraMount);
+
   // 6. Rear telemetry whip antenna
   const antBaseGeo = trackGeo(new THREE.CylinderGeometry(0.04, 0.05, 0.08, 10));
   const antBase = new THREE.Mesh(antBaseGeo, graphiteMat);
@@ -441,6 +448,7 @@ export function buildProceduralLunarRover(): ProceduralRoverRig {
     ],
     mastHead,
     cockpitAnchor,
+    mastCameraMount,
     wheelOffsets: WHEEL_POSITIONS.map((w) => ({ x: w.x, z: w.z })),
     dispose: () => {
       geometries.forEach((g) => g.dispose());

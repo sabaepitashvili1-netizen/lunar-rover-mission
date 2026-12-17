@@ -64,6 +64,26 @@ export function buildWhatWentWrongSummary(runLog: MissionRunLog): string {
     );
   }
 
+  const interruptedLegs = (runLog.legs ?? []).filter(
+    (l) => l.status === 'failed' || l.status === 'skipped' || l.status === 'stopped'
+  );
+  if (interruptedLegs.length > 0) {
+    issues.push(
+      `ეტაპების სტატუსი: ${interruptedLegs
+        .map(
+          (l) =>
+            `${l.fromLetter}→${l.toLetter} (${
+              l.status === 'skipped'
+                ? 'გამოტოვებული'
+                : l.status === 'stopped'
+                  ? 'შეჩერებული'
+                  : 'ჩაშლილი'
+            }${l.failureReason ? `: ${l.failureReason}` : ''})`
+        )
+        .join('; ')}.`
+    );
+  }
+
   if (issues.length === 0) {
     return 'გავლის განმავლობაში კრიტიკული ინციდენტები, შეჯახებები ან უსაფრთხოების დარღვევები არ დაფიქსირებულა.';
   }
@@ -82,13 +102,45 @@ export function buildDeterministicReport(
 } {
   const { verdictKind, verdictTitle } = computeHonestVerdict(runLog);
   const whatWentWrong = buildWhatWentWrongSummary(runLog);
+  const photos = runLog.photos ?? [];
+  const photosCount = runLog.photosCount ?? photos.length;
+  const photoTriggerLabel = (t: string) =>
+    t === 'scheduled' ? 'ავტო' : t === 'agent' ? 'აგენტი' : 'ხელით';
+  const photoSummaryStr =
+    photosCount > 0
+      ? `ფოტოები: ${photosCount} კადრი (${photos
+          .slice(0, 5)
+          .map(
+            (p) =>
+              `#${p.sequence} ${p.label} [${photoTriggerLabel(p.trigger)}, ${p.latDeg.toFixed(3)}°, ${p.lonDeg.toFixed(3)}°, ${p.timeUtc}]`
+          )
+          .join('; ')}${photos.length > 5 ? ` და კიდევ ${photos.length - 5}` : ''}) — სიმულაცია: 3D სცენის კადრი, არა ნამდვილი ფოტო.`
+      : 'ფოტოები: 0 კადრი გადაღებული (სიმულაცია: 3D სცენის კადრი, არა ნამდვილი ფოტო).';
+
+  const legsLine =
+    runLog.legs && runLog.legs.length > 0
+      ? `მარშრუტის ეტაპები (${runLog.legs.length}): ${runLog.legs
+          .map(
+            (l) =>
+              `${l.fromLetter}→${l.toLetter} [${l.status}, გეგმ.${l.plannedDistanceKm.toFixed(2)}კმ/ფაქტ.${l.actualDistanceKm.toFixed(2)}კმ, დახრა ${l.actualMaxSlopeDeg.toFixed(1)}°, შეჯახება=${l.collisions}]`
+          )
+          .join('; ')}.`
+      : null;
+
+  const visitedLine =
+    runLog.visitedOrder && runLog.visitedOrder.length > 0
+      ? `მონახულებული წერტილები: ${runLog.visitedOrder.join(' → ')}${runLog.returnToStart ? ' (საწყისთან დაბრუნებით)' : ''}.`
+      : null;
 
   const lines = [
     `შეფასება: ${verdictTitle}.`,
     `დავალება: "${runLog.taskText}" | ზონა: ${runLog.siteLabel}.`,
+    ...(visitedLine ? [visitedLine] : []),
+    ...(legsLine ? [legsLine] : []),
     `გეგმური მანძილი: ${runLog.planDistanceKm.toFixed(2)} კმ, ფაქტობრივი გავლილი მანძილი: ${runLog.actualDistanceKm.toFixed(2)} კმ (${runLog.elapsedSec.toFixed(1)} წმ).`,
     `დახრილობის ზღვარი: ${runLog.maxSlopeLimitDeg}°, გეგმური მაქს. დახრა: ${runLog.planMaxSlopeDeg.toFixed(1)}°, ფაქტობრივი მაქს. დახრა: ${runLog.actualMaxSlopeDeg.toFixed(1)}°.`,
     `ინციდენტები და აცილება: შეჯახებები=${runLog.collisions}, ხელახალი გეგმვები=${runLog.replans}, არიდებული სტატისტიკური ქვები=${runLog.rocksAvoided}, არიდებული კრატერის კიდეები=${runLog.craterRimsAvoided}.`,
+    photoSummaryStr,
     `ანალიზი: ${whatWentWrong}`,
   ];
   if (aiUnavailableReason) {
@@ -113,9 +165,12 @@ export function createReportRecord(params: {
   const base = buildDeterministicReport(params.runLog, params.aiUnavailableReason);
   const cleanedAiText = params.agentReportText?.trim();
   const useAiText = Boolean(params.aiGenerated && cleanedAiText);
+  const photos = params.runLog.photos ?? [];
+  const photosCount = params.runLog.photosCount ?? photos.length;
 
   return {
     id: `rep_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    missionId: params.runLog.missionId,
     createdAtIso: new Date().toISOString(),
     runLog: params.runLog,
     verdictKind: base.verdictKind,
@@ -124,6 +179,9 @@ export function createReportRecord(params: {
     statisticalRocksNote: base.statisticalRocksNote,
     agentReportText: useAiText ? cleanedAiText! : base.agentReportText,
     aiGenerated: useAiText,
+    photosCount,
+    photos,
+    trackSamples: params.runLog.trackSamples,
   };
 }
 

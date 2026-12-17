@@ -7,6 +7,8 @@ import {
   type TerrainData,
 } from '../lib/terrain.ts';
 
+import type { MissionWaypoint, PlannedMissionLeg } from '../types/mission.ts';
+
 interface MissionMinimapProps {
   patchGrid: TerrainData;
   roverCell: { gx: number; gy: number };
@@ -14,6 +16,9 @@ interface MissionMinimapProps {
   goalCell: Point | null;
   trailCells: ReadonlyArray<Point>;
   agentPath: ReadonlyArray<Point>;
+  waypoints?: ReadonlyArray<MissionWaypoint>;
+  plannedLegs?: ReadonlyArray<PlannedMissionLeg>;
+  activeLegIndex?: number;
   cautionDeg: number;
   forbiddenDeg: number;
   showSlopeOverlay: boolean;
@@ -29,6 +34,9 @@ export function MissionMinimap({
   goalCell,
   trailCells,
   agentPath,
+  waypoints,
+  plannedLegs,
+  activeLegIndex = 0,
   cautionDeg,
   forbiddenDeg,
   showSlopeOverlay,
@@ -138,8 +146,43 @@ export function MissionMinimap({
       }
     }
 
-    // 2. A* Safe Route Path (cyan)
-    if (agentPath.length > 1) {
+    // 2. Planned Multi-Leg Colored Paths (or fallback single A* cyan path)
+    if (plannedLegs && plannedLegs.length > 0) {
+      const wpById = new Map((waypoints ?? []).map((w) => [w.id, w]));
+      for (let li = 0; li < plannedLegs.length; li++) {
+        const leg = plannedLegs[li];
+        const isCurrent = li === activeLegIndex;
+        if (leg.found && leg.path.length > 1) {
+          ctx.save();
+          ctx.strokeStyle = leg.colorHex;
+          ctx.globalAlpha = isCurrent ? 1 : 0.72;
+          ctx.lineWidth = isCurrent ? 2.6 : 1.7;
+          ctx.beginPath();
+          for (let i = 0; i < leg.path.length; i++) {
+            const px = (leg.path[i].x + 0.5) * scale;
+            const py = (leg.path[i].y + 0.5) * scale;
+            if (i === 0) ctx.moveTo(px, py);
+            else ctx.lineTo(px, py);
+          }
+          ctx.stroke();
+          ctx.restore();
+        } else if (!leg.found) {
+          const fromWp = wpById.get(leg.fromId);
+          const toWp = wpById.get(leg.toId);
+          if (fromWp && toWp) {
+            ctx.save();
+            ctx.strokeStyle = '#E5533D';
+            ctx.lineWidth = 2;
+            ctx.setLineDash([4, 3]);
+            ctx.beginPath();
+            ctx.moveTo((fromWp.cell.x + 0.5) * scale, (fromWp.cell.y + 0.5) * scale);
+            ctx.lineTo((toWp.cell.x + 0.5) * scale, (toWp.cell.y + 0.5) * scale);
+            ctx.stroke();
+            ctx.restore();
+          }
+        }
+      }
+    } else if (agentPath.length > 1) {
       ctx.strokeStyle = '#5FD0C5';
       ctx.lineWidth = 2;
       ctx.beginPath();
@@ -187,8 +230,36 @@ export function MissionMinimap({
       }
     }
 
-    // 5. Goal Pin
-    if (goalCell) {
+    // 5. Lettered Waypoint Markers (A..H) or fallback single goal pin
+    if (waypoints && waypoints.length > 0) {
+      ctx.save();
+      ctx.font = 'bold 8px monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      for (let i = 0; i < waypoints.length; i++) {
+        const wp = waypoints[i];
+        const wx = (wp.cell.x + 0.5) * scale;
+        const wy = (wp.cell.y + 0.5) * scale;
+        const incomingLeg = plannedLegs?.find((l) => l.toId === wp.id && !l.isReturnLeg);
+        const fill = wp.isStart
+          ? '#F2A541'
+          : incomingLeg && !incomingLeg.found
+            ? '#E5533D'
+            : incomingLeg?.colorHex ?? '#5FD0C5';
+
+        ctx.fillStyle = '#05070D';
+        ctx.strokeStyle = fill;
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.arc(wx, wy, 6.2, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.fillStyle = '#E8EEF5';
+        ctx.fillText(wp.letter, wx, wy + 0.5);
+      }
+      ctx.restore();
+    } else if (goalCell) {
       const gx = (goalCell.x + 0.5) * scale;
       const gy = (goalCell.y + 0.5) * scale;
       ctx.fillStyle = '#5FD0C5';
@@ -233,6 +304,9 @@ export function MissionMinimap({
     goalCell,
     trailCells,
     agentPath,
+    waypoints,
+    plannedLegs,
+    activeLegIndex,
     roverImg,
     perception,
     sensorScan,
@@ -248,7 +322,7 @@ export function MissionMinimap({
       </div>
       <canvas
         ref={canvasRef}
-        title="დააჭირეთ მიზნის შესაცვლელად"
+        title="დააჭირეთ საკონტროლო წერტილის დასამატებლად"
         onClick={(e) => {
           const rect = e.currentTarget.getBoundingClientRect();
           const nx = Math.max(
@@ -270,8 +344,10 @@ export function MissionMinimap({
         className="w-[116px] h-[116px] sm:w-[144px] sm:h-[144px] block border border-[#8C8A86]/25 cursor-crosshair"
       />
       <div className="pt-1 flex items-center justify-between gap-1 text-[9px] text-[#8C8A86]">
-        <span>დააწექით მიზნისთვის</span>
-        <span className="font-mono text-[#5FD0C5]">● მიზანი</span>
+        <span>დააწექით წერტილისთვის</span>
+        <span className="font-mono text-[#5FD0C5]">
+          {waypoints && waypoints.length > 1 ? `A–${waypoints[waypoints.length - 1].letter}` : '● მიზანი'}
+        </span>
       </div>
     </div>
   );
